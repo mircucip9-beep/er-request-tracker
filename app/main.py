@@ -7,6 +7,7 @@ import base64
 import hashlib
 import html as html_lib
 import sqlite3
+from urllib.parse import quote
 
 import pandas as pd
 import streamlit as st
@@ -107,18 +108,24 @@ ensure_app_migrations()
 
 
 def inject_app_css():
-    """Apply a calmer corporate UI style without changing business logic."""
+    """Apply the enterprise dark theme. Works together with .streamlit/config.toml
+    (base=dark) which fixes light widget surfaces at the source; this CSS refines
+    typography, spacing, dropdown/menu portals, tables and the process stepper."""
     st.markdown(
         """
         <style>
             :root {
-                --er-bg: #0f172a;
-                --er-panel: #111827;
-                --er-panel-soft: #1f2937;
-                --er-border: rgba(148, 163, 184, 0.22);
-                --er-text: #e5e7eb;
-                --er-muted: #94a3b8;
+                --er-bg: #0b1220;
+                --er-bg2: #0f172a;
+                --er-panel: #111a2e;
+                --er-panel-soft: #16223c;
+                --er-field: #0f1b30;
+                --er-border: rgba(148, 163, 184, 0.20);
+                --er-border-strong: rgba(148, 163, 184, 0.34);
+                --er-text: #e6edf6;
+                --er-muted: #9fb0c7;
                 --er-blue: #38bdf8;
+                --er-blue-2: #2563eb;
                 --er-green: #22c55e;
                 --er-yellow: #f59e0b;
                 --er-red: #ef4444;
@@ -126,196 +133,199 @@ def inject_app_css():
 
             .stApp {
                 background:
-                    radial-gradient(circle at top left, rgba(56, 189, 248, 0.14), transparent 30rem),
-                    linear-gradient(135deg, #0b1120 0%, #111827 45%, #0f172a 100%);
-            }
-
-            section[data-testid="stSidebar"] {
-                background: linear-gradient(180deg, #020617 0%, #0f172a 100%);
-                border-right: 1px solid var(--er-border);
-            }
-
-            section[data-testid="stSidebar"] * {
+                    radial-gradient(1200px 480px at 88% -8%, rgba(56,189,248,0.10), transparent 60%),
+                    linear-gradient(180deg, #0b1220 0%, #0d1526 55%, #0b1220 100%);
                 color: var(--er-text);
             }
 
-            html, body, .stApp, .stMarkdown, .stText, p, span, label,
-            h1, h2, h3, h4, h5, h6, div[data-testid="stWidgetLabel"],
-            div[data-testid="stForm"], div[data-testid="stExpander"] {
-                color: var(--er-text) !important;
+            /* Enterprise system font stack (no external CDN, corporate-network safe) */
+            html, body, .stApp, input, textarea, button, select,
+            div[data-testid="stMarkdownContainer"], div[data-baseweb="select"] {
+                font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto,
+                    "Helvetica Neue", Arial, "Noto Sans", system-ui, sans-serif !important;
+                font-feature-settings: "cv02","cv03","cv04","ss01";
+            }
+            h1, h2, h3, .er-hero-title {
+                font-family: "Segoe UI Semibold", "Segoe UI", -apple-system, Roboto, system-ui, sans-serif !important;
             }
 
-            input, textarea, div[data-baseweb="input"] input,
-            div[data-baseweb="textarea"] textarea {
+            /* Tighter, more concise main container */
+            .block-container { padding-top: 1.4rem; padding-bottom: 3rem; max-width: 1400px; }
+
+            h1, h2, h3 { letter-spacing: -0.015em; color: #f4f8ff; }
+            h1 { font-weight: 800; } h2, h3 { font-weight: 700; }
+            .stApp, p, span, label, li, div[data-testid="stMarkdownContainer"] { color: var(--er-text); }
+            .stCaption, small, [data-testid="stCaptionContainer"] { color: var(--er-muted) !important; }
+
+            /* ---------- Sidebar ---------- */
+            section[data-testid="stSidebar"] {
+                background: linear-gradient(180deg, #070d1a 0%, #0c1424 100%);
+                border-right: 1px solid var(--er-border);
+            }
+            section[data-testid="stSidebar"] * { color: var(--er-text); }
+
+            /* Sidebar nav radio -> menu cards */
+            section[data-testid="stSidebar"] div[role="radiogroup"] { gap: 2px; }
+            section[data-testid="stSidebar"] div[role="radiogroup"] > label {
+                background: rgba(148,163,184,0.05);
+                border: 1px solid transparent;
+                border-radius: 10px;
+                padding: 7px 11px;
+                margin-bottom: 4px;
+                transition: background .15s ease, border-color .15s ease;
+            }
+            section[data-testid="stSidebar"] div[role="radiogroup"] > label:hover {
+                background: rgba(56,189,248,0.10);
+                border-color: rgba(56,189,248,0.40);
+            }
+
+            /* ---------- Inputs / selects / textareas ---------- */
+            input, textarea,
+            div[data-baseweb="input"] input,
+            div[data-baseweb="textarea"] textarea,
+            div[data-baseweb="select"] > div,
+            div[data-baseweb="base-input"] {
                 color: var(--er-text) !important;
                 -webkit-text-fill-color: var(--er-text) !important;
                 caret-color: var(--er-blue) !important;
+                background-color: var(--er-field) !important;
+                border-radius: 10px !important;
             }
-
+            div[data-baseweb="input"], div[data-baseweb="textarea"], div[data-baseweb="select"] > div {
+                border: 1px solid var(--er-border) !important;
+            }
             input::placeholder, textarea::placeholder {
-                color: var(--er-muted) !important;
-                -webkit-text-fill-color: var(--er-muted) !important;
-                opacity: 1 !important;
+                color: var(--er-muted) !important; -webkit-text-fill-color: var(--er-muted) !important; opacity: 1 !important;
             }
 
-            div[data-baseweb="select"] * {
+            /* ---------- Dropdown / menu portals (the white-on-white culprits) ---------- */
+            div[data-baseweb="popover"],
+            div[data-baseweb="popover"] > div,
+            div[data-baseweb="menu"],
+            ul[role="listbox"], ul[data-testid="stVirtualDropdown"] {
+                background-color: var(--er-panel) !important;
                 color: var(--er-text) !important;
-            }
-
-            h1, h2, h3 {
-                letter-spacing: -0.02em;
-            }
-
-            div[data-testid="stMetric"] {
-                background: rgba(15, 23, 42, 0.72);
-                border: 1px solid var(--er-border);
-                border-radius: 18px;
-                padding: 16px 18px;
-                box-shadow: 0 12px 30px rgba(0, 0, 0, 0.22);
-            }
-
-            div[data-testid="stDataFrame"] {
-                border-radius: 16px;
-                overflow: hidden;
-                border: 1px solid var(--er-border);
-            }
-
-            .stButton > button,
-            .stDownloadButton > button {
-                border-radius: 12px;
-                border: 1px solid rgba(56, 189, 248, 0.35);
-                background: linear-gradient(135deg, rgba(14, 165, 233, 0.92), rgba(37, 99, 235, 0.92));
-                color: white;
-                font-weight: 650;
-                box-shadow: 0 10px 22px rgba(37, 99, 235, 0.24);
-            }
-
-            .stButton > button:disabled,
-            .stDownloadButton > button:disabled {
-                background: rgba(30, 41, 59, 0.72);
-                color: rgba(226, 232, 240, 0.45);
-                border-color: rgba(148, 163, 184, 0.22);
-                box-shadow: none;
-            }
-
-            div[data-baseweb="select"] > div,
-            div[data-baseweb="input"] > div,
-            textarea {
+                border: 1px solid var(--er-border-strong) !important;
                 border-radius: 12px !important;
             }
+            li[role="option"], div[data-baseweb="menu"] li {
+                background-color: var(--er-panel) !important;
+                color: var(--er-text) !important;
+            }
+            li[role="option"]:hover, li[role="option"][aria-selected="true"],
+            div[data-baseweb="menu"] li:hover {
+                background-color: rgba(56,189,248,0.16) !important;
+                color: #ffffff !important;
+            }
+            /* Multiselect chips */
+            span[data-baseweb="tag"] { background-color: rgba(56,189,248,0.20) !important; color: #eaf6ff !important; }
 
-            .er-hero {
-                padding: 26px 30px;
-                border-radius: 24px;
-                border: 1px solid rgba(56, 189, 248, 0.22);
-                background:
-                    linear-gradient(135deg, rgba(15, 23, 42, 0.94), rgba(30, 41, 59, 0.72)),
-                    radial-gradient(circle at 90% 10%, rgba(56, 189, 248, 0.18), transparent 20rem);
-                box-shadow: 0 18px 50px rgba(0, 0, 0, 0.28);
-                margin-bottom: 22px;
+            /* ---------- Buttons ---------- */
+            .stButton > button, .stDownloadButton > button, .stFormSubmitButton > button {
+                border-radius: 11px;
+                border: 1px solid rgba(56,189,248,0.35);
+                background: linear-gradient(135deg, rgba(14,165,233,0.95), rgba(37,99,235,0.95));
+                color: #ffffff; font-weight: 650;
+                box-shadow: 0 8px 20px rgba(37,99,235,0.22);
+            }
+            .stButton > button:hover, .stDownloadButton > button:hover, .stFormSubmitButton > button:hover {
+                filter: brightness(1.06);
+                border-color: rgba(56,189,248,0.65);
+            }
+            .stButton > button:disabled, .stDownloadButton > button:disabled, .stFormSubmitButton > button:disabled {
+                background: rgba(30,41,59,0.65); color: rgba(226,232,240,0.45);
+                border-color: var(--er-border); box-shadow: none;
             }
 
-            .er-hero-title {
-                font-size: 2.05rem;
-                line-height: 1.1;
-                font-weight: 800;
-                color: #f8fafc;
-                margin-bottom: 8px;
-            }
-
-            .er-hero-subtitle {
-                color: var(--er-muted);
-                font-size: 1rem;
-            }
-
-            .rite-card {
-                border-radius: 16px;
-                padding: 14px 14px;
+            /* ---------- Metrics ---------- */
+            div[data-testid="stMetric"] {
+                background: linear-gradient(180deg, rgba(17,26,46,0.92), rgba(12,20,36,0.92));
                 border: 1px solid var(--er-border);
-                background: rgba(15, 23, 42, 0.75);
-                margin: 10px 0 16px 0;
+                border-radius: 16px; padding: 14px 16px;
+                box-shadow: 0 10px 26px rgba(0,0,0,0.25);
+            }
+            div[data-testid="stMetricValue"] { color: #f4f8ff; }
+            div[data-testid="stMetricLabel"] { color: var(--er-muted); }
+
+            /* ---------- Tables / data editor ---------- */
+            div[data-testid="stDataFrame"], div[data-testid="stDataEditor"] {
+                border-radius: 14px; overflow: hidden; border: 1px solid var(--er-border);
+            }
+            div[data-testid="stDataFrame"] thead tr th, div[data-testid="stDataEditor"] thead tr th {
+                background: #0a1120 !important; color: var(--er-text) !important; font-weight: 700;
             }
 
-            .rite-card-title {
-                font-size: 0.78rem;
-                color: var(--er-muted);
-                text-transform: uppercase;
-                letter-spacing: 0.08em;
-                margin-bottom: 6px;
+            /* ---------- Expanders / tabs / misc ---------- */
+            div[data-testid="stExpander"] {
+                border: 1px solid var(--er-border); border-radius: 12px; background: rgba(17,26,46,0.55);
             }
-
-            .rite-card-value {
-                font-size: 1.05rem;
-                font-weight: 750;
-                color: #f8fafc;
-            }
-
-            .rite-card-detail {
-                font-size: 0.82rem;
-                color: var(--er-muted);
-                margin-top: 5px;
-            }
-
-            .rite-fresh { border-color: rgba(34, 197, 94, 0.45); }
-            .rite-aging { border-color: rgba(245, 158, 11, 0.55); }
-            .rite-old { border-color: rgba(239, 68, 68, 0.65); }
-            .rite-missing { border-color: rgba(148, 163, 184, 0.35); }
-
-            /* --- Added UI polish (no business logic change) --- */
-
-            /* Sidebar nav radio: turn into clear "menu items" */
-            section[data-testid="stSidebar"] div[role="radiogroup"] > label {
-                background: rgba(15, 23, 42, 0.55);
-                border: 1px solid var(--er-border);
-                border-radius: 12px;
-                padding: 8px 12px;
-                margin-bottom: 6px;
-                transition: border-color .15s ease, background .15s ease;
-            }
-            section[data-testid="stSidebar"] div[role="radiogroup"] > label:hover {
-                border-color: rgba(56, 189, 248, 0.55);
-                background: rgba(30, 41, 59, 0.75);
-            }
-
-            /* Tabs */
             button[data-baseweb="tab"] { font-weight: 650; }
             div[data-baseweb="tab-highlight"] { background-color: var(--er-blue) !important; }
-
-            /* Dividers a touch softer */
             hr { border-color: var(--er-border) !important; }
-
-            /* Progress bar accent */
             div[data-testid="stProgress"] > div > div > div {
                 background: linear-gradient(90deg, var(--er-blue), var(--er-green)) !important;
             }
+            /* Streamlit status boxes a touch more legible on dark */
+            div[data-testid="stAlert"] { border-radius: 12px; }
 
-            /* Data editor / dataframe header readability */
-            div[data-testid="stDataFrame"] thead tr th,
-            div[data-testid="stDataEditor"] thead tr th {
-                background: rgba(2, 6, 23, 0.85) !important;
-                color: var(--er-text) !important;
-                font-weight: 700;
+            /* ---------- Hero (kept) ---------- */
+            .er-hero {
+                padding: 22px 26px; border-radius: 20px;
+                border: 1px solid rgba(56,189,248,0.22);
+                background:
+                    linear-gradient(135deg, rgba(15,23,42,0.96), rgba(22,34,60,0.78)),
+                    radial-gradient(circle at 92% 8%, rgba(56,189,248,0.18), transparent 18rem);
+                box-shadow: 0 16px 44px rgba(0,0,0,0.30); margin-bottom: 18px;
             }
-            div[data-testid="stDataEditor"] {
-                border-radius: 16px;
-                overflow: hidden;
-                border: 1px solid var(--er-border);
-            }
+            .er-hero-title { font-size: 1.9rem; line-height: 1.1; font-weight: 800; color: #f8fafc; margin-bottom: 6px; }
+            .er-hero-subtitle { color: var(--er-muted); font-size: 0.98rem; }
 
-            /* Reusable status pills (HTML helper render_status_pill) */
-            .er-pill {
-                display: inline-block;
-                padding: 2px 10px;
-                border-radius: 999px;
-                font-size: 0.78rem;
-                font-weight: 700;
-                letter-spacing: 0.02em;
-                border: 1px solid transparent;
-            }
+            /* ---------- RITE freshness cards (kept) ---------- */
+            .rite-card { border-radius: 14px; padding: 13px 14px; border: 1px solid var(--er-border);
+                background: rgba(17,26,46,0.7); margin: 10px 0 14px 0; }
+            .rite-card-title { font-size: 0.74rem; color: var(--er-muted); text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 6px; }
+            .rite-card-value { font-size: 1.02rem; font-weight: 750; color: #f8fafc; }
+            .rite-card-detail { font-size: 0.82rem; color: var(--er-muted); margin-top: 4px; }
+            .rite-fresh { border-color: rgba(34,197,94,0.45); }
+            .rite-aging { border-color: rgba(245,158,11,0.55); }
+            .rite-old { border-color: rgba(239,68,68,0.65); }
+            .rite-missing { border-color: rgba(148,163,184,0.35); }
+
+            /* ---------- Status pills (kept) ---------- */
+            .er-pill { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 700; letter-spacing: 0.02em; border: 1px solid transparent; }
             .er-pill-ready   { background: rgba(34,197,94,0.16);  color: #4ade80; border-color: rgba(34,197,94,0.45); }
             .er-pill-warning { background: rgba(245,158,11,0.16); color: #fbbf24; border-color: rgba(245,158,11,0.5); }
             .er-pill-blocked { background: rgba(239,68,68,0.16);  color: #f87171; border-color: rgba(239,68,68,0.5); }
             .er-pill-neutral { background: rgba(148,163,184,0.16);color: #cbd5e1; border-color: rgba(148,163,184,0.4); }
+
+            /* ---------- Vertical process stepper (sidebar) ---------- */
+            .er-steps { margin: 6px 2px 10px 2px; }
+            .er-steps .row { position: relative; display: flex; align-items: flex-start; gap: 10px; padding: 2px 0 12px 0; }
+            .er-steps .row:last-child { padding-bottom: 0; }
+            .er-steps .row::before {
+                content: ""; position: absolute; left: 9px; top: 22px; bottom: -2px; width: 2px;
+                background: var(--er-border-strong);
+            }
+            .er-steps .row:last-child::before { display: none; }
+            .er-steps .dot {
+                flex: 0 0 auto; width: 20px; height: 20px; border-radius: 50%;
+                display: flex; align-items: center; justify-content: center;
+                font-size: 11px; font-weight: 800; z-index: 1;
+                border: 2px solid var(--er-border-strong); background: var(--er-panel); color: var(--er-muted);
+            }
+            .er-steps .meta { display: flex; flex-direction: column; line-height: 1.1; }
+            .er-steps .name { font-size: 0.86rem; font-weight: 650; color: var(--er-text); }
+            .er-steps .sub { font-size: 0.72rem; color: var(--er-muted); margin-top: 1px; }
+            .er-steps .done .dot { background: var(--er-green); border-color: var(--er-green); color: #04210f; }
+            .er-steps .done .name { color: var(--er-muted); }
+            .er-steps .current .dot { background: var(--er-blue); border-color: var(--er-blue); color: #02131f; box-shadow: 0 0 0 4px rgba(56,189,248,0.18); }
+            .er-steps .current .name { color: #ffffff; font-weight: 750; }
+            .er-steps .done::before { background: var(--er-green); }
+            .er-steps .cancelled .dot { background: var(--er-red); border-color: var(--er-red); color: #2a0606; }
+            .er-step-link { text-decoration: none !important; display: block; border-radius: 8px; }
+            .er-step-link:hover { background: rgba(56,189,248,0.08); }
+            .er-step-link:hover .name { color: var(--er-blue); }
+            .er-step-link .row { cursor: pointer; }
         </style>
         """,
         unsafe_allow_html=True,
@@ -418,6 +428,87 @@ def render_rite_freshness_sidebar():
         """,
         unsafe_allow_html=True,
     )
+
+
+# Logical blocks of the whole ER process, shown as a vertical stepper on the left.
+PROCESS_STAGES = [
+    ("Draft", "Engineer drafts ER & Combos"),
+    ("Submitted", "Sent for approval"),
+    ("Approved", "RPE / GU TLM approved"),
+    ("In Preparation", "TLM assigns equipment"),
+    ("Ready", "ER Team prepared / baskets"),
+    ("Dispatched", "Shipped to location"),
+    ("Closed", "Job complete"),
+]
+
+
+def render_process_progress_sidebar(available_sections=None):
+    """Interactive vertical progress of one ER Request through the whole process.
+
+    Each stage links to the section where that step is performed (if the current
+    role has access to it), using ?goto= query-param navigation.
+    """
+    available_sections = set(available_sections or [])
+    # Stage -> section that handles this step (first available wins)
+    stage_targets = {
+        "Draft": ["Create ER Request", "Edit ER Request"],
+        "Submitted": ["ER Approvals", "Edit ER Request"],
+        "Approved": ["ER Approvals", "Assign Equipment"],
+        "In Preparation": ["Assign Equipment", "Request Equipment"],
+        "Ready": ["ER Report / Print View"],
+        "Dispatched": ["ER Report / Print View"],
+        "Closed": ["ER Report / Print View"],
+    }
+
+    ers = query_df(
+        "SELECT id, er_number, job_name, status FROM er_requests ORDER BY id DESC LIMIT 200"
+    )
+    st.sidebar.markdown("### Process status")
+    if ers.empty:
+        st.sidebar.caption("No ER Requests yet.")
+        return
+
+    labels = {f"{r.er_number} — {r.job_name}": int(r.id) for r in ers.itertuples()}
+    choice = st.sidebar.selectbox("Track ER", list(labels.keys()), key="track_er_progress")
+    er = ers[ers["id"] == labels[choice]].iloc[0]
+    status = str(er.get("status") or "Draft").strip()
+
+    stage_names = [s for s, _ in PROCESS_STAGES]
+    cancelled = status == "Cancelled"
+    cur = stage_names.index(status) if status in stage_names else (len(stage_names) - 1 if status == "Closed" else 0)
+
+    rows_html = []
+    for i, (name, sub) in enumerate(PROCESS_STAGES):
+        if cancelled:
+            cls, mark = ("pending", "○")
+        elif i < cur:
+            cls, mark = ("done", "✓")
+        elif i == cur:
+            cls, mark = ("current", "●")
+        else:
+            cls, mark = ("pending", "○")
+
+        target = next((t for t in stage_targets.get(name, []) if t in available_sections), None)
+        row_inner = (
+            f'<div class="row {cls}"><div class="dot">{mark}</div>'
+            f'<div class="meta"><div class="name">{esc(name)}</div>'
+            f'<div class="sub">{esc(sub)}</div></div></div>'
+        )
+        if target:
+            rows_html.append(f'<a class="er-step-link" target="_self" href="?goto={quote(target)}">{row_inner}</a>')
+        else:
+            rows_html.append(row_inner)
+
+    pct = 0 if not stage_names else int(round(100 * (cur + (0 if cancelled else 1)) / len(stage_names)))
+    if cancelled:
+        st.sidebar.markdown(
+            '<span class="er-pill er-pill-blocked">CANCELLED</span>', unsafe_allow_html=True
+        )
+    st.sidebar.markdown(
+        f'<div class="er-steps">{"".join(rows_html)}</div>', unsafe_allow_html=True
+    )
+    if not cancelled:
+        st.sidebar.caption(f"Overall: {pct}% • current status: {status} • tap a step to jump")
 
 
 def query_df(sql: str, params: tuple = ()) -> pd.DataFrame:
@@ -2020,7 +2111,20 @@ elif role == "Engineer":
 elif role == "TLM Supervisor":
     menu_options[3:3] = tlm_sections
 
-menu = st.sidebar.radio("Раздел", menu_options)
+# Click-through navigation coming from the process stepper (?goto=Section)
+if "goto" in st.query_params:
+    _goto = st.query_params["goto"]
+    try:
+        del st.query_params["goto"]
+    except Exception:
+        pass
+    if _goto in menu_options:
+        st.session_state["nav_menu"] = _goto
+
+menu = st.sidebar.radio("Раздел", menu_options, key="nav_menu")
+
+st.sidebar.markdown("---")
+render_process_progress_sidebar(available_sections=menu_options)
 
 if menu == "Upload RITE Export":
     st.header("Upload RITE Export")
@@ -2043,17 +2147,85 @@ if menu == "Upload RITE Export":
     export_xlsx_button(imports, "rite_imports.xlsx")
 
 elif menu == "Dashboard":
-    st.header("Dashboard")
-    col1, col2, col3, col4 = st.columns(4)
+    st.markdown(
+        '<div class="er-hero"><div class="er-hero-title">ER Operations Dashboard</div>'
+        '<div class="er-hero-subtitle">Equipment readiness, active requests and approval workflow at a glance.</div></div>',
+        unsafe_allow_html=True,
+    )
+
     eq = query_df("SELECT readiness_status, COUNT(*) AS qty FROM equipment GROUP BY readiness_status")
     total_eq = int(eq["qty"].sum()) if not eq.empty else 0
     ready = int(eq.loc[eq["readiness_status"] == "READY", "qty"].sum()) if not eq.empty else 0
     warning = int(eq.loc[eq["readiness_status"] == "WARNING", "qty"].sum()) if not eq.empty else 0
     blocked = int(eq.loc[eq["readiness_status"] == "BLOCKED", "qty"].sum()) if not eq.empty else 0
-    col1.metric("Equipment total", total_eq)
-    col2.metric("Ready", ready)
-    col3.metric("Warning", warning)
-    col4.metric("Blocked", blocked)
+
+    active_er_count = int(query_df(
+        f"SELECT COUNT(*) AS c FROM er_requests WHERE status IN ({','.join(['?']*len(ACTIVE_ER_STATUSES))})",
+        ACTIVE_ER_STATUSES,
+    )["c"].iloc[0])
+    active_bookings_count = int(query_df(
+        "SELECT COUNT(*) AS c FROM bookings WHERE booking_status IN ('Assigned','In Preparation','Ready','Dispatched','On Job')"
+    )["c"].iloc[0])
+
+    k1, k2, k3, k4, k5, k6 = st.columns(6)
+    k1.metric("Equipment", total_eq)
+    k2.metric("Ready", ready)
+    k3.metric("Warning", warning)
+    k4.metric("Blocked", blocked)
+    k5.metric("Active ERs", active_er_count)
+    k6.metric("Active bookings", active_bookings_count)
+
+    ch1, ch2 = st.columns(2)
+    with ch1:
+        st.markdown("##### Equipment readiness")
+        if not eq.empty:
+            st.bar_chart(eq.set_index("readiness_status")["qty"], height=240, color="#38bdf8")
+        else:
+            st.caption("No equipment loaded yet.")
+    with ch2:
+        st.markdown("##### ER Requests by status")
+        er_by_status = query_df("SELECT status, COUNT(*) AS count FROM er_requests GROUP BY status ORDER BY count DESC")
+        if not er_by_status.empty:
+            st.bar_chart(er_by_status.set_index("status")["count"], height=240, color="#22c55e")
+        else:
+            st.caption("No ER Requests yet.")
+
+    st.markdown("##### Load-out timeline — active ER Requests")
+    lo = query_df(f"""
+        SELECT er_number, job_name, status,
+               COALESCE(NULLIF(load_out_date,''), NULLIF(mobilisation_date,'')) AS load_out_date
+        FROM er_requests
+        WHERE status IN ({','.join(['?']*len(ACTIVE_ER_STATUSES))})
+    """, ACTIVE_ER_STATUSES)
+    if not lo.empty:
+        lo["load_out_dt"] = pd.to_datetime(lo["load_out_date"], errors="coerce")
+        lo = lo.dropna(subset=["load_out_dt"]).copy()
+    if lo.empty:
+        st.caption("No active ER Requests with a valid load-out / mobilisation date.")
+    else:
+        today = pd.Timestamp(datetime.now().date())
+        lo["days_to_loadout"] = (lo["load_out_dt"] - today).dt.days
+        lo = lo.sort_values("days_to_loadout")
+        chart_series = lo.set_index("er_number")["days_to_loadout"]
+        st.bar_chart(chart_series, height=240, color="#f59e0b")
+
+        def urgency(d):
+            if d < 0:
+                return "🔴 Overdue"
+            if d <= 3:
+                return "🔴 Critical"
+            if d <= 7:
+                return "🟠 Soon"
+            return "🟢 On track"
+
+        lo_table = lo.copy()
+        lo_table["load_out"] = lo_table["load_out_dt"].dt.strftime("%d-%b-%Y")
+        lo_table["urgency"] = lo_table["days_to_loadout"].apply(urgency)
+        st.dataframe(
+            lo_table[["er_number", "job_name", "status", "load_out", "days_to_loadout", "urgency"]],
+            use_container_width=True, hide_index=True,
+        )
+        export_xlsx_button(lo_table[["er_number", "job_name", "status", "load_out", "days_to_loadout", "urgency"]], "loadout_timeline.xlsx")
 
     st.subheader("Active ER Requests")
     placeholders = ",".join(["?"] * len(ACTIVE_ER_STATUSES))
@@ -2069,60 +2241,55 @@ elif menu == "Dashboard":
     st.dataframe(requests, use_container_width=True, hide_index=True)
     export_xlsx_button(requests, "active_er_requests.xlsx")
 
-    st.subheader("Equipment by PAU")
-    by_pau = query_df("""
-        SELECT COALESCE(NULLIF(pau, ''), 'NO PAU') AS pau, readiness_status, COUNT(*) AS qty
-        FROM equipment
-        GROUP BY COALESCE(NULLIF(pau, ''), 'NO PAU'), readiness_status
-        ORDER BY pau, readiness_status
-    """)
-    st.dataframe(by_pau, use_container_width=True, hide_index=True)
-    export_xlsx_button(by_pau, "equipment_by_pau.xlsx")
-
-    st.subheader("Current active bookings")
-    bookings = query_df("""
-        SELECT r.er_number, r.job_name, r.load_out_date, b.serial_no, b.equipment_id, b.unit_fa,
-               b.pau, b.au, b.booking_status, e.equip_code, e.description, e.readiness_status, e.readiness_reason
-        FROM bookings b
-        JOIN er_requests r ON r.id = b.er_request_id
-        LEFT JOIN equipment e ON e.serial_no = b.serial_no
-        WHERE b.booking_status IN ('Assigned', 'In Preparation', 'Ready', 'Dispatched', 'On Job')
-        ORDER BY r.load_out_date
-    """)
-    st.dataframe(bookings, use_container_width=True, hide_index=True)
-    export_xlsx_button(bookings, "active_bookings.xlsx")
-
-    st.subheader("ER by status")
-    er_by_status = query_df("SELECT status, COUNT(*) AS count FROM er_requests GROUP BY status ORDER BY count DESC")
-    st.dataframe(er_by_status, use_container_width=True, hide_index=True)
-    export_xlsx_button(er_by_status, "er_by_status.xlsx")
-
-    st.subheader("Approval workflow")
-    approvals = query_df("""
-        SELECT er_number, job_name, status, workflow_status,
-               blm_approval_status, gu_tlm_approval_status,
-               requester_name, tlm_supervisor_name, blm_manager_name, gu_tlm_manager_name
-        FROM er_requests
-        ORDER BY id DESC
-        LIMIT 200
-    """)
-    st.dataframe(approvals, use_container_width=True, hide_index=True)
-    export_xlsx_button(approvals, "er_approval_workflow.xlsx")
-
-    st.subheader("Equipment utilization by type")
-    utilization = query_df("""
-        SELECT e.equip_code,
-               COUNT(DISTINCT e.serial_no) AS total,
-               COUNT(DISTINCT CASE WHEN b.booking_status IN ('Assigned', 'In Preparation', 'Ready', 'Dispatched', 'On Job') THEN e.serial_no END) AS allocated,
-               COUNT(DISTINCT e.serial_no) - COUNT(DISTINCT CASE WHEN b.booking_status IN ('Assigned', 'In Preparation', 'Ready', 'Dispatched', 'On Job') THEN e.serial_no END) AS free
-        FROM equipment e
-        LEFT JOIN bookings b ON b.serial_no = e.serial_no
-        GROUP BY e.equip_code
-        ORDER BY allocated DESC, total DESC
-        LIMIT 200
-    """)
-    st.dataframe(utilization, use_container_width=True, hide_index=True)
-    export_xlsx_button(utilization, "equipment_utilization.xlsx")
+    tab_book, tab_pau, tab_appr, tab_util = st.tabs(
+        ["Active bookings", "Equipment by PAU", "Approval workflow", "Utilization by type"]
+    )
+    with tab_book:
+        bookings = query_df("""
+            SELECT r.er_number, r.job_name, r.load_out_date, b.serial_no, b.equipment_id, b.unit_fa,
+                   b.pau, b.au, b.booking_status, e.equip_code, e.description, e.readiness_status, e.readiness_reason
+            FROM bookings b
+            JOIN er_requests r ON r.id = b.er_request_id
+            LEFT JOIN equipment e ON e.serial_no = b.serial_no
+            WHERE b.booking_status IN ('Assigned', 'In Preparation', 'Ready', 'Dispatched', 'On Job')
+            ORDER BY r.load_out_date
+        """)
+        st.dataframe(bookings, use_container_width=True, hide_index=True)
+        export_xlsx_button(bookings, "active_bookings.xlsx")
+    with tab_pau:
+        by_pau = query_df("""
+            SELECT COALESCE(NULLIF(pau, ''), 'NO PAU') AS pau, readiness_status, COUNT(*) AS qty
+            FROM equipment
+            GROUP BY COALESCE(NULLIF(pau, ''), 'NO PAU'), readiness_status
+            ORDER BY pau, readiness_status
+        """)
+        st.dataframe(by_pau, use_container_width=True, hide_index=True)
+        export_xlsx_button(by_pau, "equipment_by_pau.xlsx")
+    with tab_appr:
+        approvals = query_df("""
+            SELECT er_number, job_name, status, workflow_status,
+                   blm_approval_status, gu_tlm_approval_status,
+                   requester_name, tlm_supervisor_name, blm_manager_name, gu_tlm_manager_name
+            FROM er_requests
+            ORDER BY id DESC
+            LIMIT 200
+        """)
+        st.dataframe(approvals, use_container_width=True, hide_index=True)
+        export_xlsx_button(approvals, "er_approval_workflow.xlsx")
+    with tab_util:
+        utilization = query_df("""
+            SELECT e.equip_code,
+                   COUNT(DISTINCT e.serial_no) AS total,
+                   COUNT(DISTINCT CASE WHEN b.booking_status IN ('Assigned', 'In Preparation', 'Ready', 'Dispatched', 'On Job') THEN e.serial_no END) AS allocated,
+                   COUNT(DISTINCT e.serial_no) - COUNT(DISTINCT CASE WHEN b.booking_status IN ('Assigned', 'In Preparation', 'Ready', 'Dispatched', 'On Job') THEN e.serial_no END) AS free
+            FROM equipment e
+            LEFT JOIN bookings b ON b.serial_no = e.serial_no
+            GROUP BY e.equip_code
+            ORDER BY allocated DESC, total DESC
+            LIMIT 200
+        """)
+        st.dataframe(utilization, use_container_width=True, hide_index=True)
+        export_xlsx_button(utilization, "equipment_utilization.xlsx")
 
 elif menu == "Role Contacts":
     st.header("Role Contacts")
