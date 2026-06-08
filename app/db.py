@@ -47,6 +47,7 @@ def init_db():
         located TEXT,
         pau TEXT,
         au TEXT,
+        assoc_id TEXT,
         mvt TEXT,
         tec TEXT,
         life REAL,
@@ -133,6 +134,7 @@ def init_db():
     for table, col, ddl in [
         ("equipment", "pau", "TEXT"),
         ("equipment", "au", "TEXT"),
+        ("equipment", "assoc_id", "TEXT"),
         ("er_requests", "updated_at", "TEXT"),
         ("er_requests", "mobilisation_date", "TEXT"),
         ("er_requests", "client_required_on_site_date", "TEXT"),
