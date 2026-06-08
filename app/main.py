@@ -67,6 +67,15 @@ def ensure_app_migrations():
         if col not in cols:
             cur.execute(f"ALTER TABLE er_requests ADD COLUMN {col} {ddl}")
 
+    # Combo model: engineer requests equipment by run/configuration (Combo),
+    # while TLM still assigns individual serial-number slots.
+    cur.execute("PRAGMA table_info(er_request_items)")
+    item_cols = {row[1] for row in cur.fetchall()}
+    if "combo_no" not in item_cols:
+        cur.execute("ALTER TABLE er_request_items ADD COLUMN combo_no TEXT")
+    if "string_type" not in item_cols:
+        cur.execute("ALTER TABLE er_request_items ADD COLUMN string_type TEXT DEFAULT 'Main'")
+
     cur.execute("""
     CREATE TABLE IF NOT EXISTS role_contacts (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -811,7 +820,7 @@ def build_er_report_html(er: pd.Series, items: pd.DataFrame, image_path: str = "
     )
 
     item_columns = [
-        "line_no", "item_source", "equipment_category", "equipment_type", "description",
+        "line_no", "combo_no", "item_source", "equipment_category", "equipment_type", "description",
         "assignment_status", "assigned_serial_no", "assigned_equipment_id", "assigned_unit_fa",
         "assigned_pau", "assigned_au", "Readiness Status", "assigned_readiness_reason",
         "Allocated", "mvt", "tec", "life", "rrep", "serv", "mod", "comment",
@@ -843,6 +852,7 @@ def build_er_report_html(er: pd.Series, items: pd.DataFrame, image_path: str = "
             tlm_comment_rows.append(
                 "<tr>"
                 f"<td>{esc(row.get('line_no'))}</td>"
+                f"<td>{esc(row.get('combo_no'))}</td>"
                 f"<td>{esc(row.get('equipment_type'))}</td>"
                 f"<td>{esc(row.get('assigned_serial_no'))}</td>"
                 f"<td>{esc(row.get('assignment_status'))}</td>"
@@ -852,8 +862,8 @@ def build_er_report_html(er: pd.Series, items: pd.DataFrame, image_path: str = "
             )
     tlm_comments_table = f"""
         <table>
-            <thead><tr><th>Line</th><th>Equipment Type</th><th>Serial No</th><th>Assignment Status</th><th>Readiness</th><th>TLM Comment</th></tr></thead>
-            <tbody>{''.join(tlm_comment_rows) if tlm_comment_rows else '<tr><td colspan="6">No TLM comments</td></tr>'}</tbody>
+            <thead><tr><th>Line</th><th>Combo</th><th>Equipment Type</th><th>Serial No</th><th>Assignment Status</th><th>Readiness</th><th>TLM Comment</th></tr></thead>
+            <tbody>{''.join(tlm_comment_rows) if tlm_comment_rows else '<tr><td colspan="7">No TLM comments</td></tr>'}</tbody>
         </table>
     """
 
@@ -1307,6 +1317,169 @@ def items_with_local_line_numbers(er_id: int) -> pd.DataFrame:
     return items
 
 
+def combo_sort_key(value) -> tuple[int, str]:
+    """Sort Combo labels naturally: Combo 1, Combo 2, ..., then free text."""
+    text = str(value or "").strip()
+    digits = "".join(ch for ch in text if ch.isdigit())
+    if digits:
+        return (int(digits), text)
+    return (999999, text)
+
+
+def normalize_combo_no(value) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return "Combo 1"
+    if text.lower().startswith("combo"):
+        return text
+    if text.isdigit():
+        return f"Combo {int(text)}"
+    return text
+
+
+
+
+def _is_real_combo_value(value) -> bool:
+    text = str(value or "").strip()
+    return bool(text) and text.lower() not in {"none", "nan", "null", "-"}
+
+
+def tlm_assignable_items(er_id: int) -> pd.DataFrame:
+    """Build TLM assignable slots using agreed business logic.
+
+    Engineer rows may contain many Combo lines. Combo are never simultaneous.
+    Therefore TLM must see only MAX quantity per equipment across Combo, not SUM.
+
+    If old assigned rows with empty/None Combo exist, they are preserved first,
+    but extra unassigned Combo rows are hidden from Assign Equipment.
+    """
+    items = items_with_readiness(int(er_id))
+    if items.empty:
+        return items
+
+    items = items.copy()
+    if "combo_no" not in items.columns:
+        items["combo_no"] = ""
+    items["_combo_norm"] = items["combo_no"].fillna("").astype(str).str.strip()
+
+    key_cols = ["item_source", "equipment_category", "equipment_type"]
+    for col in key_cols:
+        if col not in items.columns:
+            items[col] = ""
+
+    selected_parts = []
+
+    for _, grp in items.groupby(key_cols, dropna=False, sort=False):
+        grp = grp.copy()
+
+        # Count only real Combo rows for MAX logic.
+        combo_rows = grp[grp["_combo_norm"].map(_is_real_combo_value)]
+
+        if combo_rows.empty:
+            required_qty = len(grp)
+            candidate_pool = grp
+        else:
+            combo_counts = combo_rows.groupby("_combo_norm", dropna=False).size()
+            required_qty = int(combo_counts.max())
+
+            # Use the Combo with max qty as representative source of unassigned rows.
+            max_combo = str(combo_counts.sort_values(ascending=False).index[0])
+            candidate_pool = combo_rows[combo_rows["_combo_norm"] == max_combo]
+
+        assigned = grp[grp["assigned_serial_no"].fillna("").astype(str).str.strip() != ""].sort_values("id")
+        unassigned = candidate_pool[candidate_pool["assigned_serial_no"].fillna("").astype(str).str.strip() == ""].sort_values("id")
+
+        selected = pd.concat([assigned, unassigned], ignore_index=False).head(required_qty)
+        selected_parts.append(selected)
+
+    if not selected_parts:
+        return items.iloc[0:0].copy()
+
+    out = pd.concat(selected_parts, ignore_index=False).sort_values(["equipment_type", "id"]).reset_index(drop=True)
+    if "_combo_norm" in out.columns:
+        out = out.drop(columns=["_combo_norm"])
+    if "line_no" in out.columns:
+        out = out.drop(columns=["line_no"])
+    out.insert(0, "line_no", range(1, len(out) + 1))
+    return out
+
+
+def requested_equipment_summary_max_combo(er_id: int) -> pd.DataFrame:
+    """TLM summary table using MAX across Combo."""
+    items = items_with_readiness(int(er_id))
+    if items.empty:
+        return items
+
+    items = items.copy()
+    if "combo_no" not in items.columns:
+        items["combo_no"] = ""
+    items["_combo_norm"] = items["combo_no"].fillna("").astype(str).str.strip()
+
+    key_cols = ["item_source", "equipment_category", "equipment_type", "description"]
+    for col in key_cols:
+        if col not in items.columns:
+            items[col] = ""
+
+    rows = []
+    for keys, grp in items.groupby(key_cols, dropna=False, sort=False):
+        combo_rows = grp[grp["_combo_norm"].map(_is_real_combo_value)]
+        if combo_rows.empty:
+            requested_qty = len(grp)
+        else:
+            requested_qty = int(combo_rows.groupby("_combo_norm").size().max())
+
+        record = dict(zip(key_cols, keys if isinstance(keys, tuple) else (keys,)))
+        record["requested_qty"] = requested_qty
+        rows.append(record)
+
+    result = pd.DataFrame(rows)
+    tlm_items = tlm_assignable_items(int(er_id))
+    if not result.empty and not tlm_items.empty:
+        assigned = tlm_items.groupby(key_cols, dropna=False)["assigned_serial_no"].apply(
+            lambda s: int(s.fillna("").astype(str).str.strip().ne("").sum())
+        ).reset_index(name="assigned_qty")
+        serials = tlm_items.groupby(key_cols, dropna=False)["assigned_serial_no"].apply(
+            lambda s: ", ".join([x for x in s.fillna("").astype(str).str.strip().tolist() if x])
+        ).reset_index(name="assigned_serials")
+        result = result.merge(assigned, on=key_cols, how="left").merge(serials, on=key_cols, how="left")
+    else:
+        result["assigned_qty"] = 0
+        result["assigned_serials"] = ""
+
+    result["assigned_qty"] = result["assigned_qty"].fillna(0).astype(int)
+    result["assigned_serials"] = result.get("assigned_serials", "").fillna("") if "assigned_serials" in result.columns else ""
+    result["remaining_qty"] = result["requested_qty"].astype(int) - result["assigned_qty"].astype(int)
+    return result.sort_values("equipment_type").reset_index(drop=True)
+
+
+def requested_equipment_summary(er_id: int, by_combo: bool = False) -> pd.DataFrame:
+    """Return engineer request summarized by equipment type and qty.
+
+    This is the business view: one row means requested quantity, not one serial slot.
+    TLM assignment remains slot-based underneath so every serial number is still tracked.
+    """
+    group_cols = ["item_source", "equipment_category", "equipment_type", "description"]
+    if by_combo:
+        group_cols = ["combo_no"] + group_cols
+    df = query_df("""
+        SELECT COALESCE(NULLIF(combo_no, ''), 'Combo 1') AS combo_no,
+               item_source, equipment_category, equipment_type, description,
+               COUNT(*) AS requested_qty,
+               SUM(CASE WHEN COALESCE(assigned_serial_no, '') != '' THEN 1 ELSE 0 END) AS assigned_qty,
+               GROUP_CONCAT(NULLIF(assigned_serial_no, ''), ', ') AS assigned_serials,
+               GROUP_CONCAT(NULLIF(comment, ''), ' | ') AS comments
+        FROM er_request_items
+        WHERE er_request_id=?
+        GROUP BY """ + ", ".join(group_cols) + """
+        ORDER BY equipment_type, combo_no
+    """, (int(er_id),))
+    if not df.empty:
+        if "combo_no" in df.columns:
+            df = df.sort_values(["combo_no", "equipment_type"], key=lambda col: col.map(combo_sort_key) if col.name == "combo_no" else col).reset_index(drop=True)
+        df["remaining_qty"] = df["requested_qty"].astype(int) - df["assigned_qty"].astype(int)
+    return df
+
+
 def items_with_readiness(er_id: int) -> pd.DataFrame:
     """Return ER request items with assigned equipment readiness from latest RITE snapshot."""
     items = query_df(f"""
@@ -1365,11 +1538,11 @@ def expand_qty_rows_into_slots(er_id: int) -> int:
             slot_comment = f"{slot_comment} | {suffix}" if slot_comment else suffix
             cur.execute("""
                 INSERT INTO er_request_items(
-                    er_request_id, item_source, equipment_category, equipment_type, description,
+                    er_request_id, combo_no, item_source, equipment_category, equipment_type, description,
                     required_qty, assignment_status, comment
-                ) VALUES (?, ?, ?, ?, ?, 1, 'Required', ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, 1, 'Required', ?)
             """, (
-                er_id, row.get("item_source") or "RITE", row.get("equipment_category") or "",
+                er_id, normalize_combo_no(row.get("combo_no") or "Combo 1"), row.get("item_source") or "RITE", row.get("equipment_category") or "",
                 row.get("equipment_type") or "", row.get("description") or "", slot_comment
             ))
             created += 1
@@ -1380,9 +1553,10 @@ def expand_qty_rows_into_slots(er_id: int) -> int:
     return created
 
 
-def add_equipment_slots(er_id: int, item_source: str, equipment_category: str, equipment_type: str, description: str, qty: int, comment: str) -> int:
-    """Create one assignable request item per required unit."""
+def add_equipment_slots(er_id: int, item_source: str, equipment_category: str, equipment_type: str, description: str, qty: int, comment: str, combo_no: str = "Combo 1") -> int:
+    """Create one assignable request item per required unit, linked to an engineer Combo."""
     qty = max(1, int(qty or 1))
+    combo_no = normalize_combo_no(combo_no)
     conn = get_conn()
     cur = conn.cursor()
     for slot in range(1, qty + 1):
@@ -1392,12 +1566,12 @@ def add_equipment_slots(er_id: int, item_source: str, equipment_category: str, e
             slot_comment = f"{slot_comment} | {suffix}" if slot_comment else suffix
         cur.execute("""
             INSERT INTO er_request_items(
-                er_request_id, item_source, equipment_category, equipment_type, description, required_qty, comment
-            ) VALUES (?, ?, ?, ?, ?, 1, ?)
-        """, (er_id, item_source, equipment_category, equipment_type.strip(), description, slot_comment))
+                er_request_id, combo_no, item_source, equipment_category, equipment_type, description, required_qty, comment
+            ) VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+        """, (er_id, combo_no, item_source, equipment_category, equipment_type.strip(), description, slot_comment))
     conn.commit()
     conn.close()
-    log_action("Added equipment slots", er_id, f"{item_source}: {equipment_type} x {qty}")
+    log_action("Added equipment slots", er_id, f"{combo_no}: {item_source}: {equipment_type} x {qty}")
     return qty
 
 
@@ -1405,7 +1579,7 @@ def item_select_labels(items: pd.DataFrame) -> dict[str, int]:
     """Dropdown labels: only line number and equipment type, as requested."""
     labels = {}
     for r in items.itertuples():
-        labels[f"{int(r.line_no):03d} | {getattr(r, 'equipment_type', '')}"] = int(r.id)
+        labels[f"{int(r.line_no):03d} | {getattr(r, 'combo_no', '') or '-'} | {getattr(r, 'equipment_type', '')}"] = int(r.id)
     return labels
 
 
@@ -1771,7 +1945,7 @@ elif menu == "ER Report / Print View":
 
             st.subheader("Preview")
             preview_cols = [
-                "line_no", "equipment_type", "assignment_status", "assigned_serial_no", "Readiness Status",
+                "line_no", "combo_no", "equipment_type", "assignment_status", "assigned_serial_no", "Readiness Status",
                 "assigned_readiness_reason", "Allocated", "mvt", "tec", "life", "rrep", "serv", "mod", "comment"
             ]
             if not items.empty:
@@ -2022,7 +2196,7 @@ elif menu == "Edit ER Request":
         items = items_with_readiness(int(er_id))
         if not items.empty:
             display_cols = [
-                "line_no", "item_source", "equipment_category", "equipment_type", "description",
+                "line_no", "combo_no", "item_source", "equipment_category", "equipment_type", "description",
                 "assignment_status", "assigned_serial_no", "assigned_equipment_id", "assigned_equip_code", "Readiness", "Readiness Status",
                 "assigned_readiness_reason", "assigned_pau", "assigned_au", "comment"
             ]
@@ -2039,18 +2213,19 @@ elif menu == "Edit ER Request":
                     item_source = st.selectbox("Item source", ["RITE", "MANUAL"], index=status_index(str(item.get("item_source") or "RITE"), ["RITE", "MANUAL"]))
                     categories = ["RITE Tool"] + MANUAL_CATEGORIES if item_source == "RITE" else MANUAL_CATEGORIES
                     equipment_category = st.selectbox("Category", categories, index=status_index(str(item.get("equipment_category") or categories[0]), categories))
+                    combo_no = normalize_combo_no(st.text_input("Combo", value=str(item.get("combo_no") or "Combo 1")))
                     equipment_type = st.text_input("Equipment Type / Item Name", value=str(item.get("equipment_type") or ""))
                     description = st.text_area("Description", value=str(item.get("description") or ""))
-                    st.caption("One row = one assignable slot. To request more units, add more slots in Assign Equipment or convert old multi-qty rows.")
+                    st.caption("One row = one assignable slot. Combo is used for engineer request grouping; TLM sees summarized demand separately.")
                     required_qty = st.number_input("Required Qty per slot", min_value=1, max_value=1, value=1, disabled=True)
                     assignment_status = st.selectbox("Line status", ITEM_STATUSES, index=status_index(str(item.get("assignment_status") or "Required"), ITEM_STATUSES))
                     comment = st.text_input("Comment", value=str(item.get("comment") or ""))
                     if st.form_submit_button("Save line changes"):
                         execute("""
                             UPDATE er_request_items
-                            SET item_source=?, equipment_category=?, equipment_type=?, description=?, required_qty=?, assignment_status=?, comment=?
+                            SET combo_no=?, item_source=?, equipment_category=?, equipment_type=?, description=?, required_qty=?, assignment_status=?, comment=?
                             WHERE id=?
-                        """, (item_source, equipment_category, equipment_type, description, int(required_qty), assignment_status, comment, int(item_id)))
+                        """, (combo_no, item_source, equipment_category, equipment_type, description, int(required_qty), assignment_status, comment, int(item_id)))
                         log_action("Edited ER item", er_id, f"Item {item_id}: {equipment_type}")
                         st.success("Line updated")
             with c2:
@@ -2100,14 +2275,15 @@ elif menu == "Request Equipment":
             with st.form("request_equipment_add_item"):
                 item_source = st.radio("Item source", ["RITE", "MANUAL"], horizontal=True)
                 equipment_category = st.selectbox("Category", ["RITE Tool"] + MANUAL_CATEGORIES if item_source == "RITE" else MANUAL_CATEGORIES)
+                combo_no = normalize_combo_no(st.text_input("Combo", value="Combo 1", help="Например: Combo 1, Combo 2, Logging Combo, Backup Combo"))
                 equipment_type = st.text_input("Equipment Type / Equip Code / Item Name")
                 description = st.text_area("Description / Template field details")
-                qty = st.number_input("Required Qty", min_value=1, max_value=100, value=1)
+                qty = st.number_input("Required Qty in this Combo", min_value=1, max_value=100, value=1)
                 comment = st.text_input("Remarks / Comment from Field Engineer")
                 if st.form_submit_button("Add requested equipment"):
                     if equipment_type.strip():
                         created_slots = add_equipment_slots(
-                            int(er_id), item_source, equipment_category, equipment_type.strip(), description, int(qty), comment
+                            int(er_id), item_source, equipment_category, equipment_type.strip(), description, int(qty), comment, combo_no
                         )
                         log_action("Requested equipment", er_id, f"{equipment_type.strip()} x {created_slots}")
                         st.success(f"Added {created_slots} requested equipment slot(s)")
@@ -2120,6 +2296,7 @@ elif menu == "Request Equipment":
                 type=["txt"],
                 key=f"request_txt_upload_{er_id}",
             )
+            txt_combo_no = normalize_combo_no(st.text_input("Combo for TXT upload", value="Combo 1", key=f"request_txt_combo_{er_id}"))
             txt_comment = st.text_input("Comment for TXT upload lines", key=f"request_txt_comment_{er_id}")
             if st.button("Add modules from TXT", disabled=txt_file is None, key=f"request_txt_add_{er_id}"):
                 try:
@@ -2132,17 +2309,29 @@ elif menu == "Request Equipment":
                 else:
                     created = 0
                     for module in modules:
-                        created += add_equipment_slots(int(er_id), "RITE", "RITE Tool", module, "", 1, txt_comment)
+                        created += add_equipment_slots(int(er_id), "RITE", "RITE Tool", module, "", 1, txt_comment, txt_combo_no)
                     log_action("Requested equipment from TXT", er_id, f"{created} line(s) from TXT")
                     st.success(f"Added {created} requested equipment line(s) from TXT")
 
-            st.subheader("Requested equipment lines")
+            st.subheader("Requested equipment by Combo")
+            combo_summary = requested_equipment_summary(int(er_id), by_combo=True)
+            if not combo_summary.empty:
+                st.dataframe(combo_summary, use_container_width=True, hide_index=True)
+                export_xlsx_button(combo_summary, "request_equipment_by_combo.xlsx")
+
+            st.subheader("Requested equipment total for TLM")
+            total_summary = requested_equipment_summary_max_combo(int(er_id))
+            if not total_summary.empty:
+                st.dataframe(total_summary, use_container_width=True, hide_index=True)
+                export_xlsx_button(total_summary, "request_equipment_total_for_tlm.xlsx")
+
+            st.subheader("Requested equipment slots")
             items = items_with_readiness(int(er_id))
             if items.empty:
                 st.warning("No equipment requested yet.")
             else:
                 display_cols = [
-                    "line_no", "item_source", "equipment_category", "equipment_type", "description",
+                    "line_no", "combo_no", "item_source", "equipment_category", "equipment_type", "description",
                     "required_qty", "assignment_status", "assigned_serial_no", "Readiness", "Readiness Status", "comment"
                 ]
                 items_display = items[[c for c in display_cols if c in items.columns]]
@@ -2153,15 +2342,16 @@ elif menu == "Request Equipment":
                 item_id = labels[selected_label]
                 item = items[items["id"] == item_id].iloc[0]
                 with st.form("request_item_edit"):
+                    combo_no = normalize_combo_no(st.text_input("Combo", value=str(item.get("combo_no") or "Combo 1")))
                     equipment_type = st.text_input("Equipment Type / Item Name", value=str(item.get("equipment_type") or ""))
                     description = st.text_area("Description", value=str(item.get("description") or ""))
                     comment = st.text_input("Remarks", value=str(item.get("comment") or ""))
                     if st.form_submit_button("Save requested line"):
                         execute("""
                             UPDATE er_request_items
-                            SET equipment_type=?, description=?, comment=?
+                            SET combo_no=?, equipment_type=?, description=?, comment=?
                             WHERE id=?
-                        """, (equipment_type, description, comment, int(item_id)))
+                        """, (combo_no, equipment_type, description, comment, int(item_id)))
                         log_action("Edited requested equipment line", er_id, f"Item {item_id}: {equipment_type}")
                         st.success("Requested line updated")
                 confirm_delete = st.checkbox("I confirm deleting this requested line", key=f"request_confirm_delete_{item_id}")
@@ -2177,7 +2367,23 @@ elif menu == "Assign Equipment":
         default_pau = str(er_row.get("selected_pau") or "")
         st.info("TLM screen: review requested equipment, assign real serial numbers, add comments, then press 'Equipment assigned'.")
 
-        st.subheader("Request items")
+        st.subheader("Requested equipment total")
+        tlm_summary = requested_equipment_summary_max_combo(int(er_id))
+        if tlm_summary.empty:
+            st.warning("No equipment requested yet.")
+        else:
+            st.dataframe(tlm_summary, use_container_width=True, hide_index=True)
+            export_xlsx_button(tlm_summary, "tlm_requested_equipment_total.xlsx")
+
+        with st.expander("Engineer Combo breakdown", expanded=False):
+            combo_summary = requested_equipment_summary(int(er_id), by_combo=True)
+            if combo_summary.empty:
+                st.info("No Combo lines yet.")
+            else:
+                st.dataframe(combo_summary, use_container_width=True, hide_index=True)
+                export_xlsx_button(combo_summary, "tlm_combo_breakdown.xlsx")
+
+        st.subheader("Assignable serial slots for TLM (MAX across Combo)")
         legacy_multi_qty = query_df("""
             SELECT id, equipment_type, required_qty, assigned_serial_no
             FROM er_request_items
@@ -2192,10 +2398,10 @@ elif menu == "Assign Equipment":
                 created = expand_qty_rows_into_slots(int(er_id))
                 st.success(f"Created {created} additional slot(s). Refresh this section if needed.")
 
-        items = items_with_readiness(int(er_id))
+        items = tlm_assignable_items(int(er_id))
         if not items.empty:
             display_cols = [
-                "line_no", "item_source", "equipment_category", "equipment_type", "description",
+                "line_no", "combo_no", "item_source", "equipment_category", "equipment_type", "description",
                 "assignment_status", "assigned_serial_no", "assigned_equipment_id", "assigned_equip_code", "Readiness", "Readiness Status",
                 "Allocated", "mvt", "tec", "life", "rrep", "serv", "mod",
                 "assigned_readiness_reason", "assigned_pau", "assigned_au", "comment"
@@ -2211,7 +2417,7 @@ elif menu == "Assign Equipment":
                 selected_label = st.selectbox("Select line", list(labels.keys()), key="assign_item_select")
                 item_id = labels[selected_label]
                 selected_item = selectable_items[selectable_items["id"] == item_id].iloc[0]
-                st.write(f"Selected: **{selected_item['item_source']}** / **{selected_item['equipment_type']}**")
+                st.write(f"Selected: **{selected_item.get('combo_no') or 'Combo 1'}** / **{selected_item['item_source']}** / **{selected_item['equipment_type']}**")
 
                 if selected_item["item_source"] == "MANUAL":
                     st.info("Manual item is not searched in RITE. Use this for Ready Boxes, Rig Up Equipment, accessories, consumables, third-party items, etc.")
@@ -2408,7 +2614,7 @@ elif menu == "Assign Equipment":
                             st.success(f"Assigned {serial}")
 
         st.subheader("TLM completion")
-        current_items = items_with_readiness(int(er_id))
+        current_items = tlm_assignable_items(int(er_id))
         if current_items.empty:
             st.warning("No requested equipment lines yet. Field Engineer should add them in Request Equipment.")
         else:
