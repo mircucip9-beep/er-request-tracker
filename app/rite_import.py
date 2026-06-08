@@ -28,6 +28,7 @@ COLUMN_ALIASES = {
     "serv": ["Serv", "Service", "Service Status"],
     "mod": ["Mod", "Modification", "Modification Status"],
     "unit_fa": ["Unit FA", "Fixed Asset ID", "FA", "Asset ID", "Asset Number"],
+    "assoc_id": ["Equipment Association Id", "Equipment Association ID", "Equipment Association", "Association Id", "Association ID", "Assoc Id", "Assoc ID", "Equipment Assoc Id", "Equip Association Id"],
     "rite_status_type": ["Status Type Description", "Status", "Status Description"],
 }
 
@@ -159,6 +160,7 @@ def import_rite_file(uploaded_file) -> dict:
             "serv": clean_value(src.get(mapping.get("serv"))).upper(),
             "mod": clean_value(src.get(mapping.get("mod"))).upper(),
             "unit_fa": clean_value(src.get(mapping.get("unit_fa"))) if mapping.get("unit_fa") else "",
+            "assoc_id": clean_value(src.get(mapping.get("assoc_id"))) if mapping.get("assoc_id") else "",
             "rite_status_type": clean_value(src.get(mapping.get("rite_status_type"))) if mapping.get("rite_status_type") else "",
         }
         if not row["serial_no"] and not row["equipment_id"]:
@@ -167,9 +169,9 @@ def import_rite_file(uploaded_file) -> dict:
         cur.execute("""
         INSERT INTO equipment(
             import_id, equipment_id, equip_code, serial_no, description, located, pau, au,
-            mvt, tec, life, cert, rep, serv, mod, unit_fa, rite_status_type,
+            mvt, tec, life, cert, rep, serv, mod, unit_fa, assoc_id, rite_status_type,
             readiness_status, readiness_reason, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(serial_no, equipment_id) DO UPDATE SET
             import_id=excluded.import_id,
             equip_code=excluded.equip_code,
@@ -185,13 +187,14 @@ def import_rite_file(uploaded_file) -> dict:
             serv=excluded.serv,
             mod=excluded.mod,
             unit_fa=excluded.unit_fa,
+            assoc_id=excluded.assoc_id,
             rite_status_type=excluded.rite_status_type,
             readiness_status=excluded.readiness_status,
             readiness_reason=excluded.readiness_reason,
             updated_at=excluded.updated_at
         """, (
             import_id, row["equipment_id"], row["equip_code"], row["serial_no"], row["description"], row["located"], row["pau"], row["au"],
-            row["mvt"], row["tec"], row["life"], row["cert"], row["rep"], row["serv"], row["mod"], row["unit_fa"], row["rite_status_type"],
+            row["mvt"], row["tec"], row["life"], row["cert"], row["rep"], row["serv"], row["mod"], row["unit_fa"], row["assoc_id"], row["rite_status_type"],
             readiness_status, readiness_reason, now,
         ))
         upserted += 1

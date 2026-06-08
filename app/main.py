@@ -260,6 +260,62 @@ def inject_app_css():
             .rite-aging { border-color: rgba(245, 158, 11, 0.55); }
             .rite-old { border-color: rgba(239, 68, 68, 0.65); }
             .rite-missing { border-color: rgba(148, 163, 184, 0.35); }
+
+            /* --- Added UI polish (no business logic change) --- */
+
+            /* Sidebar nav radio: turn into clear "menu items" */
+            section[data-testid="stSidebar"] div[role="radiogroup"] > label {
+                background: rgba(15, 23, 42, 0.55);
+                border: 1px solid var(--er-border);
+                border-radius: 12px;
+                padding: 8px 12px;
+                margin-bottom: 6px;
+                transition: border-color .15s ease, background .15s ease;
+            }
+            section[data-testid="stSidebar"] div[role="radiogroup"] > label:hover {
+                border-color: rgba(56, 189, 248, 0.55);
+                background: rgba(30, 41, 59, 0.75);
+            }
+
+            /* Tabs */
+            button[data-baseweb="tab"] { font-weight: 650; }
+            div[data-baseweb="tab-highlight"] { background-color: var(--er-blue) !important; }
+
+            /* Dividers a touch softer */
+            hr { border-color: var(--er-border) !important; }
+
+            /* Progress bar accent */
+            div[data-testid="stProgress"] > div > div > div {
+                background: linear-gradient(90deg, var(--er-blue), var(--er-green)) !important;
+            }
+
+            /* Data editor / dataframe header readability */
+            div[data-testid="stDataFrame"] thead tr th,
+            div[data-testid="stDataEditor"] thead tr th {
+                background: rgba(2, 6, 23, 0.85) !important;
+                color: var(--er-text) !important;
+                font-weight: 700;
+            }
+            div[data-testid="stDataEditor"] {
+                border-radius: 16px;
+                overflow: hidden;
+                border: 1px solid var(--er-border);
+            }
+
+            /* Reusable status pills (HTML helper render_status_pill) */
+            .er-pill {
+                display: inline-block;
+                padding: 2px 10px;
+                border-radius: 999px;
+                font-size: 0.78rem;
+                font-weight: 700;
+                letter-spacing: 0.02em;
+                border: 1px solid transparent;
+            }
+            .er-pill-ready   { background: rgba(34,197,94,0.16);  color: #4ade80; border-color: rgba(34,197,94,0.45); }
+            .er-pill-warning { background: rgba(245,158,11,0.16); color: #fbbf24; border-color: rgba(245,158,11,0.5); }
+            .er-pill-blocked { background: rgba(239,68,68,0.16);  color: #f87171; border-color: rgba(239,68,68,0.5); }
+            .er-pill-neutral { background: rgba(148,163,184,0.16);color: #cbd5e1; border-color: rgba(148,163,184,0.4); }
         </style>
         """,
         unsafe_allow_html=True,
@@ -1293,6 +1349,138 @@ def apply_assignment_readiness(candidates: pd.DataFrame, home_pau_patterns: list
     candidates["assignment_order"] = candidates["assignment_status"].map({"READY": 1, "WARNING": 2, "UNKNOWN": 3, "BLOCKED": 4}).fillna(5)
     return candidates.sort_values(["source_order", "assignment_order", "equip_code", "serial_no"]).drop(columns=["source_order", "assignment_order"])
 
+
+# ---------------------------------------------------------------------------
+# Equipment associations (RITE "Equipment Association Id").
+# Tools sharing the same non-empty association id are physically assembled /
+# attached together. The id value itself is meaningless: only equality matters.
+# Common RITE sentinels for "no association" are blank / 0 / nan.
+# ---------------------------------------------------------------------------
+ASSOC_NONE_VALUES = {"", "0", "0.0", "nan", "none", "null", "-", "n/a"}
+
+
+def assoc_norm(value) -> str:
+    """Normalize an association id; return '' when it means 'no association'."""
+    text = str(value if value is not None else "").strip()
+    if text.lower() in ASSOC_NONE_VALUES:
+        return ""
+    return text
+
+
+def association_members(assoc_id) -> pd.DataFrame:
+    """All equipment sharing the same (real) association id, with allocation info."""
+    a = assoc_norm(assoc_id)
+    if not a:
+        return pd.DataFrame()
+    return query_df(f"""
+        SELECT equip_code, serial_no, equipment_id, unit_fa, assoc_id, description,
+               located, pau, au,
+               ({active_allocation_sql('e')}) AS Alocated,
+               mvt, tec, life, cert, rep, serv, mod, readiness_status, readiness_reason
+        FROM equipment e
+        WHERE TRIM(COALESCE(assoc_id, '')) = ?
+        ORDER BY equip_code, serial_no
+    """, (a,))
+
+
+def er_assigned_serials(er_id: int) -> set[str]:
+    """Serial numbers currently assigned (any status) to request lines of this ER."""
+    df = query_df(
+        "SELECT assigned_serial_no FROM er_request_items "
+        "WHERE er_request_id=? AND COALESCE(assigned_serial_no,'') <> ''",
+        (int(er_id),),
+    )
+    if df.empty:
+        return set()
+    return {str(s).strip() for s in df["assigned_serial_no"].tolist() if str(s).strip()}
+
+
+def open_slots_for_type(er_id: int, equip_code: str) -> pd.DataFrame:
+    """Unassigned RITE request slots in this ER whose equipment_type matches a code."""
+    code = str(equip_code or "").strip()
+    if not code:
+        return pd.DataFrame()
+    return query_df(
+        "SELECT id, equipment_type, combo_no FROM er_request_items "
+        "WHERE er_request_id=? AND COALESCE(item_source,'RITE')='RITE' "
+        "AND COALESCE(assigned_serial_no,'')='' "
+        "AND UPPER(TRIM(equipment_type)) = UPPER(TRIM(?)) ORDER BY id",
+        (int(er_id), code),
+    )
+
+
+def assign_equipment_to_item(er_id: int, item_id: int, eq: dict, comment: str = "") -> None:
+    """Low-level assignment used for association partners. Same effect as the
+    manual TLM assign path: update the request line and open an active booking.
+    Caller is responsible for conflict / readiness checks beforehand."""
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    serial = str(eq.get("serial_no") or "")
+    execute_many([
+        ("""
+            UPDATE er_request_items
+            SET assigned_serial_no=?, assigned_equipment_id=?, assigned_unit_fa=?,
+                assigned_pau=?, assigned_au=?, assignment_status='Assigned', comment=?
+            WHERE id=?
+        """, (serial, eq.get("equipment_id"), eq.get("unit_fa"), eq.get("pau"), eq.get("au"), comment, int(item_id))),
+        ("""
+            INSERT INTO bookings(er_request_id, item_id, serial_no, equipment_id, unit_fa, pau, au, booking_status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (int(er_id), int(item_id), serial, eq.get("equipment_id"), eq.get("unit_fa"), eq.get("pau"), eq.get("au"), "Assigned", now)),
+    ])
+    log_action("Assigned association partner", er_id, f"Item {item_id}: serial {serial}, assoc {eq.get('assoc_id')}")
+
+
+def split_associations_for_er(er_id: int) -> pd.DataFrame:
+    """Detect associations that are only partially assigned to this ER.
+
+    For every tool assigned to this ER that belongs to an association, list the
+    association members that are NOT assigned to this same ER. Those rows tell the
+    TLM which links must be broken in RITE (or which partners still need assigning).
+    """
+    assigned = query_df("""
+        SELECT i.assigned_serial_no AS serial_no, e.assoc_id AS assoc_id, e.equip_code AS equip_code
+        FROM er_request_items i
+        JOIN equipment e
+          ON e.serial_no = i.assigned_serial_no
+         AND (i.assigned_equipment_id IS NULL OR i.assigned_equipment_id = '' OR e.equipment_id = i.assigned_equipment_id)
+        WHERE i.er_request_id = ? AND COALESCE(i.assigned_serial_no,'') <> ''
+    """, (int(er_id),))
+    if assigned.empty:
+        return pd.DataFrame()
+
+    assigned["_assoc"] = assigned["assoc_id"].apply(assoc_norm)
+    assoc_ids = sorted({a for a in assigned["_assoc"].tolist() if a})
+    if not assoc_ids:
+        return pd.DataFrame()
+
+    in_er = er_assigned_serials(er_id)
+    rows = []
+    for a in assoc_ids:
+        members = association_members(a)
+        if members.empty:
+            continue
+        members = members.copy()
+        members["in_this_er"] = members["serial_no"].astype(str).str.strip().isin(in_er)
+        missing = members[~members["in_this_er"]]
+        if missing.empty:
+            continue  # whole association is assigned here → fine
+        for _, m in missing.iterrows():
+            raw_alloc = m.get("Alocated")
+            alloc = "" if pd.isna(raw_alloc) else str(raw_alloc).strip()
+            if alloc.lower() in {"", "nan", "none", "null"}:
+                alloc = ""
+            rows.append({
+                "assoc_id": a,
+                "equip_code": m.get("equip_code"),
+                "serial_no": m.get("serial_no"),
+                "equipment_id": m.get("equipment_id"),
+                "pau": m.get("pau"),
+                "partner_state": "Allocated elsewhere: " + alloc if alloc else "Not assigned to this ER",
+                "readiness_status": m.get("readiness_status"),
+            })
+    return pd.DataFrame(rows)
+
+
 def build_subject(country: str, client: str, rig: str, well: str, req_date: date | str, fdp: str) -> str:
     parts = ["ER Request", country, client, rig, well, str(req_date), fdp]
     return " | ".join([str(p).strip() for p in parts if str(p).strip()])
@@ -1573,6 +1761,183 @@ def add_equipment_slots(er_id: int, item_source: str, equipment_category: str, e
     conn.close()
     log_action("Added equipment slots", er_id, f"{combo_no}: {item_source}: {equipment_type} x {qty}")
     return qty
+
+
+def combo_list_for_er(er_id: int) -> list[str]:
+    """Distinct Combo labels already used in this ER, naturally sorted."""
+    df = query_df(
+        "SELECT DISTINCT COALESCE(NULLIF(TRIM(combo_no), ''), 'Combo 1') AS combo_no "
+        "FROM er_request_items WHERE er_request_id=?",
+        (int(er_id),),
+    )
+    combos = [str(c) for c in df["combo_no"].tolist()] if not df.empty else []
+    return sorted(set(combos), key=combo_sort_key)
+
+
+def combo_builder_grid(er_id: int, combo_no: str) -> pd.DataFrame:
+    """Aggregate the slot rows of one Combo into an editable grid (one row per equip type).
+
+    The on-disk model stays slot-based (one row per unit); this view just rolls slots up
+    into 'Equipment Type + Qty' so the engineer can edit a whole Combo at once.
+    """
+    combo_no = normalize_combo_no(combo_no)
+    rows = query_df(
+        "SELECT equipment_type, description, comment, assigned_serial_no "
+        "FROM er_request_items "
+        "WHERE er_request_id=? AND COALESCE(NULLIF(TRIM(combo_no), ''), 'Combo 1')=? "
+        "ORDER BY id",
+        (int(er_id), combo_no),
+    )
+    cols = ["Equipment Type", "Qty", "Description", "Comment", "Assigned"]
+    if rows.empty:
+        return pd.DataFrame(columns=cols)
+    rows["_type"] = rows["equipment_type"].fillna("").astype(str).str.strip()
+    rows = rows[rows["_type"] != ""]
+    if rows.empty:
+        return pd.DataFrame(columns=cols)
+    rows["_assigned"] = rows["assigned_serial_no"].fillna("").astype(str).str.strip().ne("")
+    grouped = []
+    for etype, grp in rows.groupby("_type", sort=False):
+        grouped.append({
+            "Equipment Type": etype,
+            "Qty": int(len(grp)),
+            "Description": next((str(x) for x in grp["description"].fillna("").tolist() if str(x).strip()), ""),
+            "Comment": next((str(x) for x in grp["comment"].fillna("").tolist() if str(x).strip()), ""),
+            "Assigned": int(grp["_assigned"].sum()),
+        })
+    return pd.DataFrame(grouped, columns=cols)
+
+
+def reconcile_combo_items(er_id: int, combo_no: str, item_source: str, equipment_category: str, edited_df: pd.DataFrame) -> dict:
+    """Save a whole Combo from the builder grid in one action.
+
+    Storage stays slot-based (one er_request_items row per unit), so TLM MAX-across-Combo
+    logic and serial tracking keep working unchanged. Safety rules:
+      * assigned slots are NEVER deleted automatically (active TLM bookings stay intact);
+      * only unassigned slots are created/removed to match the requested Qty;
+      * reducing Qty below the already-assigned count is reported as a warning, not forced.
+    """
+    combo_no = normalize_combo_no(combo_no)
+    category = "RITE Tool" if item_source == "RITE" else (equipment_category or "")
+    summary = {"created": 0, "deleted": 0, "updated": 0, "warnings": []}
+
+    current = query_df(
+        "SELECT * FROM er_request_items "
+        "WHERE er_request_id=? AND COALESCE(NULLIF(TRIM(combo_no), ''), 'Combo 1')=?",
+        (int(er_id), combo_no),
+    )
+    if not current.empty:
+        current["_type_up"] = current["equipment_type"].fillna("").astype(str).str.strip().str.upper()
+        current["_assigned"] = current["assigned_serial_no"].fillna("").astype(str).str.strip().ne("")
+
+    def slots_for(type_upper: str) -> pd.DataFrame:
+        if current.empty:
+            return current
+        return current[current["_type_up"] == type_upper]
+
+    targets: dict[str, dict] = {}
+    for _, r in edited_df.iterrows():
+        etype = str(r.get("Equipment Type") or "").strip()
+        if not etype:
+            continue
+        try:
+            qty = int(r.get("Qty") if r.get("Qty") not in (None, "") else 1)
+        except (TypeError, ValueError):
+            qty = 1
+        targets[etype.upper()] = {
+            "type": etype,
+            "qty": max(1, qty),
+            "description": str(r.get("Description") or "").strip(),
+            "comment": str(r.get("Comment") or "").strip(),
+        }
+
+    conn = get_conn()
+    cur = conn.cursor()
+    handled: set[str] = set()
+
+    for key, t in targets.items():
+        handled.add(key)
+        slots = slots_for(key)
+        n_assigned = int(slots["_assigned"].sum()) if not slots.empty else 0
+        unassigned = slots[~slots["_assigned"]] if not slots.empty else slots
+        n_unassigned = 0 if (unassigned is None or unassigned.empty) else len(unassigned)
+
+        # keep description/comment in sync on existing rows of this type
+        if not slots.empty:
+            for sid in slots["id"].tolist():
+                cur.execute(
+                    "UPDATE er_request_items SET description=?, comment=? WHERE id=?",
+                    (t["description"], t["comment"], int(sid)),
+                )
+            summary["updated"] += len(slots)
+
+        need_unassigned = max(0, t["qty"] - n_assigned)
+        if t["qty"] < n_assigned:
+            summary["warnings"].append(
+                f"{t['type']}: requested {t['qty']} but {n_assigned} already assigned — "
+                "assigned units kept, unassign them in 'Assign Equipment' first."
+            )
+
+        if need_unassigned > n_unassigned:
+            for _ in range(need_unassigned - n_unassigned):
+                cur.execute(
+                    "INSERT INTO er_request_items(er_request_id, combo_no, item_source, "
+                    "equipment_category, equipment_type, description, required_qty, comment) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 1, ?)",
+                    (int(er_id), combo_no, item_source, category, t["type"], t["description"], t["comment"]),
+                )
+                summary["created"] += 1
+        elif need_unassigned < n_unassigned:
+            to_delete = n_unassigned - need_unassigned
+            del_ids = unassigned.sort_values("id", ascending=False)["id"].tolist()[:to_delete]
+            for did in del_ids:
+                cur.execute("DELETE FROM er_request_items WHERE id=?", (int(did),))
+                summary["deleted"] += 1
+
+    # types removed from the grid: drop their unassigned slots, keep assigned with a warning
+    if not current.empty:
+        for key in [k for k in current["_type_up"].unique() if k and k not in handled]:
+            slots = slots_for(key)
+            unassigned = slots[~slots["_assigned"]]
+            assigned = slots[slots["_assigned"]]
+            for did in unassigned["id"].tolist():
+                cur.execute("DELETE FROM er_request_items WHERE id=?", (int(did),))
+                summary["deleted"] += 1
+            if not assigned.empty:
+                summary["warnings"].append(
+                    f"{slots.iloc[0]['equipment_type']}: removed from list but "
+                    f"{len(assigned)} assigned unit(s) kept — unassign first to remove fully."
+                )
+
+    conn.commit()
+    conn.close()
+    log_action("Combo builder save", er_id, f"{combo_no}: +{summary['created']} / -{summary['deleted']}")
+    return summary
+
+
+def delete_combo(er_id: int, combo_no: str) -> dict:
+    """Delete a whole Combo's unassigned slots. Assigned slots are kept (must be unassigned first)."""
+    combo_no = normalize_combo_no(combo_no)
+    slots = query_df(
+        "SELECT id, assigned_serial_no FROM er_request_items "
+        "WHERE er_request_id=? AND COALESCE(NULLIF(TRIM(combo_no), ''), 'Combo 1')=?",
+        (int(er_id), combo_no),
+    )
+    summary = {"deleted": 0, "kept_assigned": 0}
+    if slots.empty:
+        return summary
+    conn = get_conn()
+    cur = conn.cursor()
+    for _, r in slots.iterrows():
+        if str(r.get("assigned_serial_no") or "").strip():
+            summary["kept_assigned"] += 1
+        else:
+            cur.execute("DELETE FROM er_request_items WHERE id=?", (int(r["id"]),))
+            summary["deleted"] += 1
+    conn.commit()
+    conn.close()
+    log_action("Deleted combo (unassigned slots)", er_id, f"{combo_no}: -{summary['deleted']}")
+    return summary
 
 
 def item_select_labels(items: pd.DataFrame) -> dict[str, int]:
@@ -2272,92 +2637,156 @@ elif menu == "Request Equipment":
                 st.info("Upload a graphical file and press Save assembly image.")
 
         with left_col:
-            with st.form("request_equipment_add_item"):
-                item_source = st.radio("Item source", ["RITE", "MANUAL"], horizontal=True)
-                equipment_category = st.selectbox("Category", ["RITE Tool"] + MANUAL_CATEGORIES if item_source == "RITE" else MANUAL_CATEGORIES)
-                combo_no = normalize_combo_no(st.text_input("Combo", value="Combo 1", help="Например: Combo 1, Combo 2, Logging Combo, Backup Combo"))
-                equipment_type = st.text_input("Equipment Type / Equip Code / Item Name")
-                description = st.text_area("Description / Template field details")
-                qty = st.number_input("Required Qty in this Combo", min_value=1, max_value=100, value=1)
-                comment = st.text_input("Remarks / Comment from Field Engineer")
-                if st.form_submit_button("Add requested equipment"):
-                    if equipment_type.strip():
-                        created_slots = add_equipment_slots(
-                            int(er_id), item_source, equipment_category, equipment_type.strip(), description, int(qty), comment, combo_no
-                        )
-                        log_action("Requested equipment", er_id, f"{equipment_type.strip()} x {created_slots}")
-                        st.success(f"Added {created_slots} requested equipment slot(s)")
-                    else:
-                        st.error("Equipment Type / Item Name is required")
+            # ----------------------------------------------------------------
+            # COMBO BUILDER: edit a whole Combo at once in one editable grid.
+            # Storage stays slot-based underneath; only the editing UX changed.
+            # ----------------------------------------------------------------
+            st.subheader("Combo builder")
 
-            st.subheader("Mass upload from TXT")
-            txt_file = st.file_uploader(
-                "Upload TXT file: one required module per line",
-                type=["txt"],
-                key=f"request_txt_upload_{er_id}",
-            )
-            txt_combo_no = normalize_combo_no(st.text_input("Combo for TXT upload", value="Combo 1", key=f"request_txt_combo_{er_id}"))
-            txt_comment = st.text_input("Comment for TXT upload lines", key=f"request_txt_comment_{er_id}")
-            if st.button("Add modules from TXT", disabled=txt_file is None, key=f"request_txt_add_{er_id}"):
-                try:
-                    raw_text = txt_file.getvalue().decode("utf-8-sig")
-                except UnicodeDecodeError:
-                    raw_text = txt_file.getvalue().decode("cp1251", errors="ignore")
-                modules = [line.strip().split(maxsplit=1)[0] for line in raw_text.splitlines() if line.strip()]
-                if not modules:
-                    st.error("TXT file does not contain module names.")
-                else:
-                    created = 0
-                    for module in modules:
-                        created += add_equipment_slots(int(er_id), "RITE", "RITE Tool", module, "", 1, txt_comment, txt_combo_no)
-                    log_action("Requested equipment from TXT", er_id, f"{created} line(s) from TXT")
-                    st.success(f"Added {created} requested equipment line(s) from TXT")
-
-            st.subheader("Requested equipment by Combo")
-            combo_summary = requested_equipment_summary(int(er_id), by_combo=True)
-            if not combo_summary.empty:
-                st.dataframe(combo_summary, use_container_width=True, hide_index=True)
-                export_xlsx_button(combo_summary, "request_equipment_by_combo.xlsx")
-
-            st.subheader("Requested equipment total for TLM")
-            total_summary = requested_equipment_summary_max_combo(int(er_id))
-            if not total_summary.empty:
-                st.dataframe(total_summary, use_container_width=True, hide_index=True)
-                export_xlsx_button(total_summary, "request_equipment_total_for_tlm.xlsx")
-
-            st.subheader("Requested equipment slots")
-            items = items_with_readiness(int(er_id))
-            if items.empty:
-                st.warning("No equipment requested yet.")
+            existing_combos = combo_list_for_er(int(er_id))
+            NEW_COMBO = "➕ New Combo…"
+            combo_choices = existing_combos + [NEW_COMBO]
+            pick = st.selectbox("Combo to edit", combo_choices, key=f"combo_pick_{er_id}")
+            if pick == NEW_COMBO:
+                default_name = f"Combo {len(existing_combos) + 1}"
+                combo_no = normalize_combo_no(
+                    st.text_input("New Combo name", value=default_name, key=f"combo_new_name_{er_id}",
+                                  help="Например: Combo 1, MDT Combo, Backup Combo")
+                )
             else:
-                display_cols = [
-                    "line_no", "combo_no", "item_source", "equipment_category", "equipment_type", "description",
-                    "required_qty", "assignment_status", "assigned_serial_no", "Readiness", "Readiness Status", "comment"
-                ]
-                items_display = items[[c for c in display_cols if c in items.columns]]
-                st.dataframe(items_display, use_container_width=True, hide_index=True)
-                export_xlsx_button(items_display, "request_items.xlsx")
-                labels = item_select_labels(items)
-                selected_label = st.selectbox("Select line to edit/delete", list(labels.keys()), key="request_item_select")
-                item_id = labels[selected_label]
-                item = items[items["id"] == item_id].iloc[0]
-                with st.form("request_item_edit"):
-                    combo_no = normalize_combo_no(st.text_input("Combo", value=str(item.get("combo_no") or "Combo 1")))
-                    equipment_type = st.text_input("Equipment Type / Item Name", value=str(item.get("equipment_type") or ""))
-                    description = st.text_area("Description", value=str(item.get("description") or ""))
-                    comment = st.text_input("Remarks", value=str(item.get("comment") or ""))
-                    if st.form_submit_button("Save requested line"):
-                        execute("""
-                            UPDATE er_request_items
-                            SET combo_no=?, equipment_type=?, description=?, comment=?
-                            WHERE id=?
-                        """, (combo_no, equipment_type, description, comment, int(item_id)))
-                        log_action("Edited requested equipment line", er_id, f"Item {item_id}: {equipment_type}")
-                        st.success("Requested line updated")
-                confirm_delete = st.checkbox("I confirm deleting this requested line", key=f"request_confirm_delete_{item_id}")
-                if st.button("Delete requested line", disabled=not confirm_delete, key="request_delete_line"):
-                    delete_item_with_release(int(item_id), int(er_id))
-                    st.success("Requested line deleted")
+                combo_no = normalize_combo_no(pick)
+
+            c1, c2 = st.columns([1, 1])
+            with c1:
+                item_source = st.radio("Item source", ["RITE", "MANUAL"], horizontal=True, key=f"combo_src_{er_id}")
+            with c2:
+                if item_source == "MANUAL":
+                    equipment_category = st.selectbox("Category", MANUAL_CATEGORIES, key=f"combo_cat_{er_id}")
+                else:
+                    equipment_category = "RITE Tool"
+                    st.text_input("Category", value="RITE Tool", disabled=True, key=f"combo_cat_ro_{er_id}")
+
+            st.markdown(f"**Editing: {combo_no}** — add a row per tool, set Qty, then press *Save Combo*.")
+            combo_ver = st.session_state.get(f"combo_ver_{er_id}", 0)
+            grid = combo_builder_grid(int(er_id), combo_no)
+            edited_combo = st.data_editor(
+                grid,
+                num_rows="dynamic",
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Equipment Type": st.column_config.TextColumn("Equipment Type / Equip Code", required=True, width="medium"),
+                    "Qty": st.column_config.NumberColumn("Qty", min_value=1, max_value=100, step=1, default=1, width="small"),
+                    "Description": st.column_config.TextColumn("Description", width="large"),
+                    "Comment": st.column_config.TextColumn("Comment", width="medium"),
+                    "Assigned": st.column_config.NumberColumn(
+                        "Assigned", help="Units already given a serial number by TLM. Read-only and protected.",
+                        disabled=True, width="small",
+                    ),
+                },
+                key=f"combo_editor_{er_id}_{combo_no}_{combo_ver}",
+            )
+
+            bcol1, bcol2, _ = st.columns([1, 1, 2])
+            with bcol1:
+                if st.button("💾 Save Combo", key=f"combo_save_{er_id}", type="primary"):
+                    res = reconcile_combo_items(int(er_id), combo_no, item_source, equipment_category, edited_combo)
+                    st.success(f"Saved {combo_no}: +{res['created']} added, -{res['deleted']} removed.")
+                    for w in res["warnings"]:
+                        st.warning(w)
+                    st.session_state[f"combo_ver_{er_id}"] = combo_ver + 1
+                    st.rerun()
+            with bcol2:
+                if pick != NEW_COMBO and existing_combos:
+                    if st.button("🗑 Delete Combo", key=f"combo_del_{er_id}"):
+                        res = delete_combo(int(er_id), combo_no)
+                        st.success(f"Deleted {res['deleted']} slot(s) from {combo_no}.")
+                        if res["kept_assigned"]:
+                            st.warning(f"{res['kept_assigned']} assigned slot(s) kept — unassign in 'Assign Equipment' first.")
+                        st.session_state[f"combo_ver_{er_id}"] = combo_ver + 1
+                        st.rerun()
+            st.caption(
+                "Combos are NOT simultaneous: the TLM requirement equals the MAX quantity of each type "
+                "across all Combos. Assigned units are protected and never auto-removed."
+            )
+
+            with st.expander("Mass upload from TXT (one module per line)", expanded=False):
+                txt_file = st.file_uploader("TXT file", type=["txt"], key=f"request_txt_upload_{er_id}")
+                txt_combo_no = normalize_combo_no(
+                    st.text_input("Target Combo for TXT", value=combo_no, key=f"request_txt_combo_{er_id}")
+                )
+                txt_comment = st.text_input("Comment for TXT lines", key=f"request_txt_comment_{er_id}")
+                if st.button("Add modules from TXT", disabled=txt_file is None, key=f"request_txt_add_{er_id}"):
+                    try:
+                        raw_text = txt_file.getvalue().decode("utf-8-sig")
+                    except UnicodeDecodeError:
+                        raw_text = txt_file.getvalue().decode("cp1251", errors="ignore")
+                    modules = [line.strip().split(maxsplit=1)[0] for line in raw_text.splitlines() if line.strip()]
+                    if not modules:
+                        st.error("TXT file does not contain module names.")
+                    else:
+                        created = 0
+                        for module in modules:
+                            created += add_equipment_slots(int(er_id), "RITE", "RITE Tool", module, "", 1, txt_comment, txt_combo_no)
+                        log_action("Requested equipment from TXT", er_id, f"{created} line(s) from TXT")
+                        st.success(f"Added {created} requested equipment line(s) from TXT")
+                        st.rerun()
+
+            st.divider()
+
+            sm1, sm2 = st.columns(2)
+            with sm1:
+                st.subheader("By Combo")
+                combo_summary = requested_equipment_summary(int(er_id), by_combo=True)
+                if not combo_summary.empty:
+                    st.dataframe(combo_summary, use_container_width=True, hide_index=True)
+                    export_xlsx_button(combo_summary, "request_equipment_by_combo.xlsx")
+                else:
+                    st.info("No Combo lines yet.")
+            with sm2:
+                st.subheader("Total for TLM (MAX across Combos)")
+                total_summary = requested_equipment_summary_max_combo(int(er_id))
+                if not total_summary.empty:
+                    st.dataframe(total_summary, use_container_width=True, hide_index=True)
+                    export_xlsx_button(total_summary, "request_equipment_total_for_tlm.xlsx")
+                else:
+                    st.info("Nothing requested yet.")
+
+            with st.expander("Advanced: per-slot table, edit / delete a single line", expanded=False):
+                items = items_with_readiness(int(er_id))
+                if items.empty:
+                    st.warning("No equipment requested yet.")
+                else:
+                    display_cols = [
+                        "line_no", "combo_no", "item_source", "equipment_category", "equipment_type", "description",
+                        "required_qty", "assignment_status", "assigned_serial_no", "Readiness", "Readiness Status", "comment"
+                    ]
+                    items_display = items[[c for c in display_cols if c in items.columns]]
+                    st.dataframe(items_display, use_container_width=True, hide_index=True)
+                    export_xlsx_button(items_display, "request_items.xlsx")
+                    labels = item_select_labels(items)
+                    selected_label = st.selectbox("Select line to edit/delete", list(labels.keys()), key="request_item_select")
+                    item_id = labels[selected_label]
+                    item = items[items["id"] == item_id].iloc[0]
+                    with st.form("request_item_edit"):
+                        e_combo_no = normalize_combo_no(st.text_input("Combo", value=str(item.get("combo_no") or "Combo 1")))
+                        e_equipment_type = st.text_input("Equipment Type / Item Name", value=str(item.get("equipment_type") or ""))
+                        e_description = st.text_area("Description", value=str(item.get("description") or ""))
+                        e_comment = st.text_input("Remarks", value=str(item.get("comment") or ""))
+                        if st.form_submit_button("Save requested line"):
+                            execute("""
+                                UPDATE er_request_items
+                                SET combo_no=?, equipment_type=?, description=?, comment=?
+                                WHERE id=?
+                            """, (e_combo_no, e_equipment_type, e_description, e_comment, int(item_id)))
+                            log_action("Edited requested equipment line", er_id, f"Item {item_id}: {e_equipment_type}")
+                            st.success("Requested line updated")
+                            st.rerun()
+                    confirm_delete = st.checkbox("I confirm deleting this requested line", key=f"request_confirm_delete_{item_id}")
+                    if st.button("Delete requested line", disabled=not confirm_delete, key="request_delete_line"):
+                        delete_item_with_release(int(item_id), int(er_id))
+                        st.success("Requested line deleted")
+                        st.rerun()
 
 elif menu == "Assign Equipment":
     st.header("Assign Equipment")
@@ -2367,12 +2796,30 @@ elif menu == "Assign Equipment":
         default_pau = str(er_row.get("selected_pau") or "")
         st.info("TLM screen: review requested equipment, assign real serial numbers, add comments, then press 'Equipment assigned'.")
 
-        st.subheader("Requested equipment total")
+        st.subheader("Assignment progress")
         tlm_summary = requested_equipment_summary_max_combo(int(er_id))
         if tlm_summary.empty:
             st.warning("No equipment requested yet.")
         else:
-            st.dataframe(tlm_summary, use_container_width=True, hide_index=True)
+            req_total = int(tlm_summary["requested_qty"].sum())
+            asg_total = int(tlm_summary["assigned_qty"].sum())
+            rem_total = max(0, req_total - asg_total)
+            pct = int(round(100 * asg_total / req_total)) if req_total else 0
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Required", req_total)
+            m2.metric("Assigned", asg_total)
+            m3.metric("Remaining", rem_total)
+            m4.metric("Complete", f"{pct}%")
+            st.progress(pct / 100 if req_total else 0.0)
+
+            prog = tlm_summary.copy()
+            prog["Status"] = prog["remaining_qty"].apply(
+                lambda r: "✅ Done" if int(r) <= 0 else f"⏳ {int(r)} left"
+            )
+            show_cols = [c for c in ["equipment_type", "description", "requested_qty",
+                                     "assigned_qty", "remaining_qty", "Status", "assigned_serials"]
+                         if c in prog.columns]
+            st.dataframe(prog[show_cols], use_container_width=True, hide_index=True)
             export_xlsx_button(tlm_summary, "tlm_requested_equipment_total.xlsx")
 
         with st.expander("Engineer Combo breakdown", expanded=False):
@@ -2455,7 +2902,7 @@ elif menu == "Assign Equipment":
                     )
                     if strict_code_search:
                         candidates = query_df(f"""
-                            SELECT equip_code, serial_no, equipment_id, unit_fa, description, located, pau, au,
+                            SELECT equip_code, serial_no, equipment_id, unit_fa, assoc_id, description, located, pau, au,
                                    ({active_allocation_sql('e')}) AS Alocated,
                                    mvt, tec, life, cert, rep, serv, mod, readiness_status, readiness_reason
                             FROM equipment e
@@ -2468,7 +2915,7 @@ elif menu == "Assign Equipment":
                     else:
                         st.warning("Description search is enabled. Check Equip Code carefully before assignment.")
                         candidates = query_df(f"""
-                            SELECT equip_code, serial_no, equipment_id, unit_fa, description, located, pau, au,
+                            SELECT equip_code, serial_no, equipment_id, unit_fa, assoc_id, description, located, pau, au,
                                    ({active_allocation_sql('e')}) AS Alocated,
                                    mvt, tec, life, cert, rep, serv, mod, readiness_status, readiness_reason
                             FROM equipment e
@@ -2485,9 +2932,34 @@ elif menu == "Assign Equipment":
                         candidates = apply_assignment_readiness(candidates, home_pau_patterns)
                         candidates.insert(0, "readiness", candidates["assignment_status"].apply(readiness_icon))
                         candidates.insert(1, "availability", candidates["source"].apply(lambda x: f"{local_icon(x)} {x}"))
+
+                        fcol1, fcol2 = st.columns([1, 1])
+                        with fcol1:
+                            only_ready = st.checkbox(
+                                "Only READY", value=False,
+                                key=f"filter_ready_{er_id}_{item_id}",
+                                help="Hide WARNING / BLOCKED / UNKNOWN candidates.",
+                            )
+                        with fcol2:
+                            only_exact = st.checkbox(
+                                "Only exact Equip Code match", value=False,
+                                key=f"filter_exact_{er_id}_{item_id}",
+                                help=f"Show only assets whose Equip Code equals '{selected_item.get('equipment_type')}'.",
+                            )
+                        if only_ready:
+                            candidates = candidates[candidates["assignment_status"] == "READY"]
+                        if only_exact:
+                            want = str(selected_item.get("equipment_type") or "").strip().upper()
+                            candidates = candidates[
+                                candidates["equip_code"].fillna("").astype(str).str.strip().str.upper() == want
+                            ]
+                        if candidates.empty:
+                            st.info("No candidates match the current filters. Clear the filters above.")
+                            st.stop()
+
                         display_order = [
                             "readiness", "availability", "assignment_status", "assignment_reason", "Alocated",
-                            "equip_code", "serial_no", "equipment_id", "unit_fa", "description", "located", "pau", "au",
+                            "equip_code", "serial_no", "equipment_id", "unit_fa", "assoc_id", "description", "located", "pau", "au",
                             "mvt", "tec", "life", "cert", "rep", "serv", "mod", "readiness_status", "readiness_reason",
                         ]
                         candidates = candidates.reset_index(drop=True)
@@ -2525,6 +2997,68 @@ elif menu == "Assign Equipment":
                             f"Equipment ID {chosen_equipment_id or '-'} | FA {chosen_unit_fa or '-'} | "
                             f"PAU {chosen.get('pau') or '-'} | {chosen.get('assignment_status') or '-'}"
                         )
+
+                        # ---- Equipment association (RITE Equipment Association Id) ----
+                        chosen_assoc = assoc_norm(chosen.get("assoc_id"))
+                        if chosen_assoc:
+                            members = association_members(chosen_assoc)
+                            partners = members[
+                                members["serial_no"].astype(str).str.strip() != serial
+                            ].copy() if not members.empty else members
+                            if not partners.empty:
+                                partners = apply_assignment_readiness(partners, home_pau_patterns)
+                                in_er = er_assigned_serials(int(er_id))
+                                partners["in_this_er"] = partners["serial_no"].astype(str).str.strip().isin(in_er)
+                                st.markdown(f"#### 🔗 Association {chosen_assoc}")
+                                st.warning(
+                                    f"This tool is assembled / linked with {len(partners)} other tool(s) "
+                                    f"(same Equipment Association Id = {chosen_assoc}). "
+                                    "Assign the whole association together, or plan to break the link in RITE."
+                                )
+                                partner_view = partners[[c for c in [
+                                    "in_this_er", "assignment_status", "assignment_reason", "Alocated",
+                                    "equip_code", "serial_no", "equipment_id", "pau", "readiness_status"
+                                ] if c in partners.columns]].rename(columns={"in_this_er": "Assigned in this ER"})
+                                st.dataframe(partner_view, use_container_width=True, hide_index=True)
+
+                                # Auto-assign convenience: READY partners that have a matching open slot
+                                assignable_partners = []
+                                blockers = []
+                                for _, p in partners.iterrows():
+                                    if bool(p.get("in_this_er")):
+                                        continue
+                                    p_serial = str(p.get("serial_no") or "").strip()
+                                    p_code = str(p.get("equip_code") or "").strip()
+                                    if p.get("assignment_status") == "BLOCKED":
+                                        blockers.append(f"{p_code} / SN {p_serial}: {p.get('assignment_reason') or 'BLOCKED'}")
+                                        continue
+                                    other = active_bookings_for_serial(p_serial, str(p.get("equipment_id") or ""), str(p.get("unit_fa") or ""))
+                                    if not other.empty and (other["er_request_id"].astype(int) != int(er_id)).any():
+                                        blockers.append(f"{p_code} / SN {p_serial}: already booked in another ER")
+                                        continue
+                                    slots = open_slots_for_type(int(er_id), p_code)
+                                    if slots.empty:
+                                        blockers.append(f"{p_code} / SN {p_serial}: no open request slot for this code in this ER")
+                                        continue
+                                    assignable_partners.append((int(slots.iloc[0]["id"]), p))
+
+                                if assignable_partners:
+                                    if st.button(
+                                        f"🔗 Assign {len(assignable_partners)} association partner(s) to matching open slots",
+                                        key=f"assoc_assign_{er_id}_{item_id}_{chosen_assoc}",
+                                    ):
+                                        for slot_id, p in assignable_partners:
+                                            assign_equipment_to_item(int(er_id), slot_id, {
+                                                "serial_no": p.get("serial_no"),
+                                                "equipment_id": p.get("equipment_id"),
+                                                "unit_fa": p.get("unit_fa"),
+                                                "pau": p.get("pau"),
+                                                "au": p.get("au"),
+                                            }, comment=f"Association {chosen_assoc}")
+                                        st.success(f"Assigned {len(assignable_partners)} association partner(s).")
+                                        st.rerun()
+                                if blockers:
+                                    st.info("Partners that need manual handling (assign by hand or break link in RITE):\n- " + "\n- ".join(blockers))
 
                         if str(chosen.get("equip_code") or "").strip().upper() != str(selected_item.get("equipment_type") or "").strip().upper():
                             st.warning(
@@ -2612,6 +3146,20 @@ elif menu == "Assign Equipment":
                             ])
                             log_action("Assigned equipment", er_id, f"Item {item_id}: serial {serial}, PAU {chosen['pau']}, AU {chosen['au']}")
                             st.success(f"Assigned {serial}")
+
+        st.subheader("Association check")
+        split_assoc = split_associations_for_er(int(er_id))
+        if split_assoc.empty:
+            st.success("No split associations: every assigned tool has its association partners assigned to this ER (or has no association).")
+        else:
+            n_groups = split_assoc["assoc_id"].nunique()
+            st.warning(
+                f"{n_groups} association(s) are only partially assigned to this ER. "
+                "The partners below are linked in RITE but NOT assigned here — assign them too, "
+                "or break the association in RITE before load-out."
+            )
+            st.dataframe(split_assoc, use_container_width=True, hide_index=True)
+            export_xlsx_button(split_assoc, "split_associations.xlsx")
 
         st.subheader("TLM completion")
         current_items = tlm_assignable_items(int(er_id))
